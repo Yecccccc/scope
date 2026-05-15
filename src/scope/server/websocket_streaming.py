@@ -1,0 +1,657 @@
+"""WebSocket-based video streaming as a TCP fallback for WebRTC.
+
+This module provides an alternative transport when UDP/STUN/TURN are blocked
+or unreliable (typical for behind-NAT/restricted networks where ICE fails).
+
+Design
+------
+- One WebSocket connection per session.
+- The first message from the client is a JSON text frame containing the same
+  ``initialParameters`` payload used by ``/api/v1/webrtc/offer`` (graph,
+  pipeline_ids, prompts, etc.). The graph **may** include ``source`` nodes —
+  in that case the client is expected to upload video frames as binary
+  WebSocket messages so the pipeline can run video2video.
+- The server reuses :class:`FrameProcessor` to drive the pipeline graph, then
+  reads frames from each sink node, encodes them to JPEG with PIL and pushes
+  them to the client as binary frames prefixed by an 8-byte header.
+
+Wire format (binary frames)
+---------------------------
+
+    [1 byte msg_type][1 byte index][2 bytes flags][4 bytes payload_len][payload...]
+
+Server -> client
+    msg_type = 0x01 -> JPEG video frame for a sink node.
+                       index = sink index (see ``stream_started.sinks``).
+
+Client -> server
+    msg_type = 0x10 -> JPEG video frame uploaded for a source node.
+                       index = source index (see ``stream_started.sources``).
+
+Text frames carry control / parameter / notification messages encoded as JSON
+(symmetric to the WebRTC data channel messages).
+
+Verbose logging
+---------------
+Every meaningful state transition is logged at INFO level so users can debug
+connection failures purely from the server log (no DevTools required).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import io
+import json
+import logging
+import struct
+import time
+import uuid
+from fractions import Fraction
+from typing import TYPE_CHECKING, Any
+
+import numpy as np
+from av import VideoFrame
+from fastapi import WebSocket, WebSocketDisconnect
+from PIL import Image
+
+from scope.core.nodes.registry import NodeRegistry
+
+from .frame_processor import FrameProcessor
+from .media_packets import ensure_video_packet
+
+if TYPE_CHECKING:
+    from .pipeline_manager import PipelineManager
+    from .tempo_sync import TempoSync
+
+
+logger = logging.getLogger(__name__)
+
+
+# ---- Wire-format constants ----
+# Server -> client
+_MSG_VIDEO_JPEG = 0x01
+# Client -> server
+_MSG_INPUT_VIDEO_JPEG = 0x10
+
+_HEADER_FMT = "!BBHI"  # msg_type, index, flags, payload_len
+_HEADER_SIZE = struct.calcsize(_HEADER_FMT)
+
+
+def _encode_jpeg(rgb_array: np.ndarray, quality: int = 75) -> bytes:
+    """Encode an RGB ndarray to JPEG bytes using Pillow."""
+    img = Image.fromarray(rgb_array, mode="RGB")
+    buf = io.BytesIO()
+    img.save(buf, format="JPEG", quality=quality)
+    return buf.getvalue()
+
+
+def _decode_jpeg_to_rgb(jpeg_bytes: bytes) -> np.ndarray:
+    """Decode JPEG bytes to a uint8 RGB ndarray (HxWx3)."""
+    img = Image.open(io.BytesIO(jpeg_bytes))
+    if img.mode != "RGB":
+        img = img.convert("RGB")
+    return np.asarray(img, dtype=np.uint8)
+
+
+def _parse_graph_node_ids_by_type(
+    initial_parameters: dict, node_type: str
+) -> list[str]:
+    """Extract every node id of *node_type* from the graph (declaration order)."""
+    out: list[str] = []
+    graph_data = initial_parameters.get("graph") or {}
+    for node in graph_data.get("nodes", []) or []:
+        if isinstance(node, dict) and node.get("type") == node_type:
+            out.append(node["id"])
+    return out
+
+
+class WebSocketStreamSession:
+    """A single client streaming session over WebSocket."""
+
+    def __init__(
+        self,
+        ws: WebSocket,
+        pipeline_manager: PipelineManager,
+        tempo_sync: TempoSync | None = None,
+    ):
+        self.id = str(uuid.uuid4())
+        self.ws = ws
+        self.pipeline_manager = pipeline_manager
+        self.tempo_sync = tempo_sync
+        self.frame_processor: FrameProcessor | None = None
+        self._send_lock = asyncio.Lock()
+        self._closed = False
+        self._sink_ids: list[str] = []
+        self._source_ids: list[str] = []
+        # Default config — can be overridden by the client's init message
+        self.fps_target: float = 15.0
+        self.jpeg_quality: int = 75
+        self._pump_tasks: list[asyncio.Task] = []
+        # Captured in run() so worker threads (FrameProcessor's
+        # notification_callback fires from such a thread) can schedule
+        # coroutines safely.
+        self._loop: asyncio.AbstractEventLoop | None = None
+        # Stats for upstream (client -> server) frame ingestion.
+        self._upstream_frames: int = 0
+        self._upstream_bytes: int = 0
+        self._upstream_last_log = time.monotonic()
+        # Synthetic PTS counter for uploaded frames (each source node has its
+        # own monotonic counter so packets carry a sensible timestamp).
+        self._upstream_pts: dict[str, int] = {}
+
+    # ============================== lifecycle ==============================
+    async def run(self) -> None:
+        """Main entry point: handshake, then pump frames + handle messages."""
+        peer = getattr(self.ws, "client", None)
+        logger.info(f"[WS] Accepting connection: session={self.id} peer={peer}")
+        try:
+            await self.ws.accept()
+        except Exception as e:
+            logger.exception(f"[WS] accept() failed for session={self.id}: {e}")
+            return
+        self._loop = asyncio.get_running_loop()
+        logger.info(f"[WS] Accepted: session={self.id} peer={peer}")
+
+        # ---- Receive init message ----
+        try:
+            init_msg = await self.ws.receive_text()
+        except WebSocketDisconnect as e:
+            logger.warning(
+                f"[WS] Client disconnected before sending init: "
+                f"session={self.id} code={e.code} reason={e.reason!r}"
+            )
+            return
+        except Exception as e:
+            logger.exception(
+                f"[WS] Failed to receive init message: session={self.id} err={e}"
+            )
+            await self._safe_close(code=1011, reason="init recv failed")
+            return
+
+        try:
+            initial_parameters = json.loads(init_msg)
+            if not isinstance(initial_parameters, dict):
+                raise ValueError("init message must be a JSON object")
+        except Exception as e:
+            logger.error(
+                f"[WS] Bad init message (len={len(init_msg)}): session={self.id} "
+                f"err={e}"
+            )
+            await self._send_text({"type": "error", "message": f"bad init: {e}"})
+            await self._safe_close(code=1008, reason="invalid init")
+            return
+
+        # Optional client tunables
+        if "fps" in initial_parameters:
+            try:
+                self.fps_target = float(initial_parameters["fps"])
+            except (TypeError, ValueError):
+                pass
+        if "jpeg_quality" in initial_parameters:
+            try:
+                self.jpeg_quality = int(initial_parameters["jpeg_quality"])
+            except (TypeError, ValueError):
+                pass
+
+        pipeline_ids = initial_parameters.get("pipeline_ids", []) or []
+        input_mode = initial_parameters.get("input_mode")
+        graph_data = initial_parameters.get("graph") or {}
+        n_graph_nodes = len(graph_data.get("nodes", []) or [])
+        n_graph_edges = len(graph_data.get("edges", []) or [])
+        logger.info(
+            f"[WS] init params: session={self.id} pipeline_ids={pipeline_ids} "
+            f"input_mode={input_mode} graph_nodes={n_graph_nodes} "
+            f"graph_edges={n_graph_edges} fps_target={self.fps_target} "
+            f"jpeg_quality={self.jpeg_quality}"
+        )
+
+        # Re-key pipelines under their graph node id (mirrors webrtc.py).
+        try:
+            self._rekey_pipelines(initial_parameters)
+        except Exception as e:
+            logger.exception(f"[WS] _rekey_pipelines failed: {e}")
+            await self._send_text(
+                {"type": "error", "message": f"rekey failed: {e}"}
+            )
+            await self._safe_close(code=1011, reason="rekey failed")
+            return
+
+        # ---- Validate produced kinds ----
+        try:
+            produces_video = NodeRegistry.chain_produces_video(pipeline_ids)
+            produces_audio = NodeRegistry.chain_produces_audio(pipeline_ids)
+        except Exception as e:
+            logger.exception(f"[WS] chain_produces_* check failed: {e}")
+            await self._send_text(
+                {"type": "error", "message": f"pipeline check failed: {e}"}
+            )
+            await self._safe_close(code=1011, reason="pipeline check failed")
+            return
+
+        if not produces_video:
+            msg = (
+                "Selected pipeline(s) do not produce video; the WebSocket "
+                "transport only supports video output."
+            )
+            logger.warning(f"[WS] {msg} session={self.id}")
+            await self._send_text({"type": "error", "message": msg})
+            await self._safe_close(code=1003, reason="no video output")
+            return
+
+        # ---- Discover sinks / sources from graph ----
+        self._sink_ids = _parse_graph_node_ids_by_type(initial_parameters, "sink")
+        if not self._sink_ids:
+            self._sink_ids = ["__primary__"]
+        self._source_ids = _parse_graph_node_ids_by_type(
+            initial_parameters, "source"
+        )
+
+        logger.info(
+            f"[WS] graph topology: session={self.id} "
+            f"sinks={self._sink_ids} sources={self._source_ids}"
+        )
+
+        # ---- Build the FrameProcessor ----
+        try:
+            self.frame_processor = FrameProcessor(
+                pipeline_manager=self.pipeline_manager,
+                initial_parameters=initial_parameters,
+                notification_callback=self._notification_callback,
+                session_id=self.id,
+                tempo_sync=self.tempo_sync,
+            )
+            self.frame_processor.set_expected_kinds(
+                video=True,
+                audio=False,  # WS transport does not carry audio
+            )
+            self.frame_processor.start()
+        except Exception as e:
+            logger.exception(
+                f"[WS] FrameProcessor start failed: session={self.id} err={e}"
+            )
+            await self._send_text(
+                {"type": "error", "message": f"frame processor failed: {e}"}
+            )
+            await self._safe_close(code=1011, reason="frame processor failed")
+            return
+        logger.info(f"[WS] FrameProcessor started for session {self.id}")
+
+        # ---- Hand back transport metadata to client ----
+        await self._send_text(
+            {
+                "type": "stream_started",
+                "session_id": self.id,
+                "sinks": [
+                    {"index": i, "node_id": sid}
+                    for i, sid in enumerate(self._sink_ids)
+                ],
+                "sources": [
+                    {"index": i, "node_id": sid}
+                    for i, sid in enumerate(self._source_ids)
+                ],
+                "fps": self.fps_target,
+                "produces_audio": produces_audio,
+                "expects_input_video": bool(self._source_ids),
+            }
+        )
+
+        # ---- Spawn pump tasks (one per sink) ----
+        loop = asyncio.get_running_loop()
+        for idx, sink_id in enumerate(self._sink_ids):
+            self._pump_tasks.append(
+                loop.create_task(
+                    self._pump_sink(idx, sink_id),
+                    name=f"ws-pump-{self.id}-{idx}",
+                )
+            )
+
+        # ---- Receive loop (text params + binary upload frames) ----
+        try:
+            await self._recv_loop()
+        finally:
+            await self.close()
+
+    async def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        for task in self._pump_tasks:
+            task.cancel()
+        for task in self._pump_tasks:
+            try:
+                await task
+            except (asyncio.CancelledError, Exception):
+                pass
+        self._pump_tasks.clear()
+        if self.frame_processor is not None:
+            try:
+                self.frame_processor.stop()
+            except Exception as e:
+                logger.warning(f"[WS] frame_processor.stop() failed: {e}")
+            self.frame_processor = None
+        await self._safe_close()
+        logger.info(
+            f"[WS] Session {self.id} closed "
+            f"upstream_frames={self._upstream_frames} "
+            f"upstream_bytes={self._upstream_bytes}"
+        )
+
+    # ============================ send helpers =============================
+    async def _send_text(self, payload: dict) -> None:
+        if self._closed:
+            return
+        try:
+            async with self._send_lock:
+                await self.ws.send_text(json.dumps(payload))
+        except Exception as e:
+            logger.debug(f"[WS] send_text failed: {e}")
+            self._closed = True
+
+    async def _send_video_jpeg(self, sink_idx: int, jpeg_bytes: bytes) -> None:
+        if self._closed:
+            return
+        if len(jpeg_bytes) > 0xFFFFFFFF:
+            logger.warning("[WS] JPEG too large, dropping frame")
+            return
+        header = struct.pack(
+            _HEADER_FMT,
+            _MSG_VIDEO_JPEG,
+            sink_idx & 0xFF,
+            0,
+            len(jpeg_bytes),
+        )
+        try:
+            async with self._send_lock:
+                await self.ws.send_bytes(header + jpeg_bytes)
+        except Exception as e:
+            logger.debug(f"[WS] send_bytes failed: {e}")
+            self._closed = True
+
+    async def _safe_close(
+        self, code: int = 1000, reason: str = ""
+    ) -> None:  # pragma: no cover
+        try:
+            await self.ws.close(code=code, reason=reason)
+        except Exception:
+            pass
+
+    # ============================== recv loop ==============================
+    async def _recv_loop(self) -> None:
+        while not self._closed:
+            try:
+                message = await self.ws.receive()
+            except WebSocketDisconnect as e:
+                logger.info(
+                    f"[WS] client disconnected: session={self.id} "
+                    f"code={e.code} reason={e.reason!r}"
+                )
+                return
+            except Exception as e:
+                logger.warning(f"[WS] recv error: session={self.id} err={e}")
+                return
+
+            mtype = message.get("type")
+            if mtype == "websocket.disconnect":
+                logger.info(f"[WS] websocket.disconnect: session={self.id}")
+                return
+            if mtype != "websocket.receive":
+                continue
+
+            text = message.get("text")
+            data = message.get("bytes")
+            if text is not None:
+                await self._handle_text(text)
+            elif data is not None:
+                await self._handle_binary(data)
+
+    async def _handle_text(self, text: str) -> None:
+        try:
+            payload = json.loads(text)
+        except json.JSONDecodeError:
+            logger.warning("[WS] received non-JSON text frame, ignoring")
+            return
+        if not isinstance(payload, dict):
+            return
+
+        ptype = payload.get("type")
+        if ptype == "ping":
+            await self._send_text({"type": "pong", "t": payload.get("t")})
+            return
+        if ptype == "pause":
+            if self.frame_processor is not None:
+                self.frame_processor.paused = bool(payload.get("paused", False))
+            return
+
+        # Default: treat as a parameter update (same shape as the WebRTC
+        # data-channel messages).
+        if self.frame_processor is not None:
+            try:
+                self.frame_processor.update_parameters(payload)
+            except Exception as e:
+                logger.warning(f"[WS] update_parameters failed: {e}")
+
+    async def _handle_binary(self, data: bytes) -> None:
+        """Decode one client->server binary frame and route to its source."""
+        if len(data) < _HEADER_SIZE:
+            logger.warning(
+                f"[WS] binary frame too small: {len(data)} bytes (header={_HEADER_SIZE})"
+            )
+            return
+        msg_type, index, _flags, payload_len = struct.unpack(
+            _HEADER_FMT, data[:_HEADER_SIZE]
+        )
+        if _HEADER_SIZE + payload_len > len(data):
+            logger.warning(
+                f"[WS] truncated binary frame: msg=0x{msg_type:02x} "
+                f"index={index} payload_len={payload_len} actual={len(data)}"
+            )
+            return
+        payload = data[_HEADER_SIZE : _HEADER_SIZE + payload_len]
+
+        if msg_type == _MSG_INPUT_VIDEO_JPEG:
+            await self._handle_input_video_jpeg(index, payload)
+        else:
+            logger.warning(
+                f"[WS] unknown binary msg type: 0x{msg_type:02x} (len={payload_len})"
+            )
+
+    async def _handle_input_video_jpeg(
+        self, source_idx: int, jpeg_bytes: bytes
+    ) -> None:
+        if not self._source_ids:
+            logger.warning(
+                "[WS] received upload frame but graph has no source nodes; "
+                "ignoring"
+            )
+            return
+        if source_idx >= len(self._source_ids):
+            logger.warning(
+                f"[WS] upload frame source_idx={source_idx} out of range "
+                f"(have {len(self._source_ids)})"
+            )
+            return
+        if self.frame_processor is None:
+            return
+        source_node_id = self._source_ids[source_idx]
+
+        try:
+            arr = await asyncio.to_thread(_decode_jpeg_to_rgb, jpeg_bytes)
+        except Exception as e:
+            logger.warning(f"[WS] failed to decode upload JPEG: {e}")
+            return
+
+        try:
+            video_frame = VideoFrame.from_ndarray(arr, format="rgb24")
+            # Synthesize a monotonic PTS so the downstream pacing logic has
+            # something coherent to work with.
+            self._upstream_pts[source_node_id] = (
+                self._upstream_pts.get(source_node_id, 0) + 1
+            )
+            video_frame.pts = self._upstream_pts[source_node_id]
+            video_frame.time_base = Fraction(1, 90000)
+        except Exception as e:
+            logger.warning(f"[WS] VideoFrame.from_ndarray failed: {e}")
+            return
+
+        try:
+            ok = await asyncio.to_thread(
+                self.frame_processor.put_to_source,
+                video_frame,
+                source_node_id,
+            )
+        except Exception as e:
+            logger.exception(f"[WS] put_to_source failed: {e}")
+            return
+
+        if not ok:
+            logger.debug(
+                f"[WS] put_to_source returned False source={source_node_id}"
+            )
+
+        self._upstream_frames += 1
+        self._upstream_bytes += len(jpeg_bytes)
+        now = time.monotonic()
+        if now - self._upstream_last_log >= 5.0:
+            logger.info(
+                f"[WS] upload stats session={self.id} "
+                f"frames={self._upstream_frames} "
+                f"bytes={self._upstream_bytes}"
+            )
+            self._upstream_last_log = now
+
+    # =============================== pump =================================
+    async def _pump_sink(self, sink_idx: int, sink_id: str) -> None:
+        """Read packets from a sink and push them as JPEGs at fps_target."""
+        assert self.frame_processor is not None
+        fp = self.frame_processor
+        period = 1.0 / max(self.fps_target, 1.0)
+        next_deadline = time.monotonic()
+        first_frame_emitted = False
+        consecutive_errors = 0
+        try:
+            while not self._closed:
+                # Pace by wall clock so we don't flood the WS.
+                now = time.monotonic()
+                if now < next_deadline:
+                    await asyncio.sleep(next_deadline - now)
+                next_deadline = max(time.monotonic(), next_deadline) + period
+
+                try:
+                    if sink_id == "__primary__":
+                        packet = fp.get_packet()
+                    else:
+                        packet = fp.get_packet_from_sink(sink_id)
+                except Exception as e:
+                    consecutive_errors += 1
+                    logger.warning(f"[WS] get_packet error ({sink_id}): {e}")
+                    if consecutive_errors > 30:
+                        return
+                    await asyncio.sleep(0.05)
+                    continue
+
+                consecutive_errors = 0
+                if packet is None:
+                    # No frame yet — try again on the next tick.
+                    continue
+
+                try:
+                    packet = ensure_video_packet(packet)
+                    tensor = packet.tensor
+                    # Squeeze a possible leading batch dim (matches QueueVideoTrack).
+                    if tensor.dim() == 4 and tensor.shape[0] == 1:
+                        tensor = tensor.squeeze(0)
+                    if tensor.is_cuda:
+                        tensor = tensor.cpu()
+                    arr = tensor.numpy()
+                    if arr.dtype != np.uint8:
+                        arr = np.clip(arr, 0, 255).astype(np.uint8)
+                    if arr.ndim != 3 or arr.shape[2] != 3:
+                        logger.warning(f"[WS] unexpected frame shape {arr.shape}")
+                        continue
+                    jpeg_bytes = await asyncio.to_thread(
+                        _encode_jpeg, arr, self.jpeg_quality
+                    )
+                except Exception as e:
+                    logger.warning(f"[WS] encode error ({sink_id}): {e}")
+                    continue
+
+                if not first_frame_emitted:
+                    first_frame_emitted = True
+                    logger.info(
+                        f"[WS] first sink frame emitted: session={self.id} "
+                        f"sink={sink_id} idx={sink_idx} bytes={len(jpeg_bytes)}"
+                    )
+                    try:
+                        fp.notify_first_video_packet()
+                    except Exception:
+                        pass
+
+                await self._send_video_jpeg(sink_idx, jpeg_bytes)
+        except asyncio.CancelledError:
+            pass
+        except Exception as e:
+            logger.error(f"[WS] pump_sink crashed ({sink_id}): {e}")
+
+    # ============================== helpers ================================
+    def _rekey_pipelines(self, initial_parameters: dict) -> None:
+        """Match webrtc.py: re-register pipelines under their graph node id."""
+        graph_data = initial_parameters.get("graph")
+        if not (graph_data and isinstance(graph_data, dict)):
+            return
+        original_instances: dict[str, Any] = {}
+        for node in graph_data.get("nodes", []):
+            if node.get("type") == "pipeline" and node.get("pipeline_id"):
+                pid = node["pipeline_id"]
+                if pid not in original_instances:
+                    try:
+                        original_instances[pid] = (
+                            self.pipeline_manager.get_pipeline_by_id(pid)
+                        )
+                    except Exception:
+                        pass
+        for node in graph_data.get("nodes", []):
+            if node.get("type") == "pipeline" and node.get("pipeline_id"):
+                pid = node["pipeline_id"]
+                if pid in original_instances:
+                    self.pipeline_manager.set_pipeline_instance(
+                        node["id"], original_instances[pid]
+                    )
+                    logger.info(
+                        f"[WS] Re-keyed pipeline {pid} as {node['id']} for graph"
+                    )
+
+    def _notification_callback(self, message: dict) -> None:
+        """Forward FrameProcessor notifications to the client as JSON.
+
+        Called from FrameProcessor's worker thread — must be thread-safe.
+        """
+        loop = self._loop
+        if loop is None or not loop.is_running():
+            return
+        try:
+            loop.call_soon_threadsafe(
+                lambda: asyncio.create_task(self._send_text(message))
+            )
+        except RuntimeError:
+            # Loop closed
+            pass
+
+
+async def handle_websocket_stream(
+    ws: WebSocket,
+    pipeline_manager: PipelineManager,
+    tempo_sync: TempoSync | None = None,
+) -> None:
+    """FastAPI endpoint entry point — wraps a single :class:`WebSocketStreamSession`."""
+    session = WebSocketStreamSession(ws, pipeline_manager, tempo_sync)
+    try:
+        await session.run()
+    except WebSocketDisconnect as e:
+        logger.info(
+            f"[WS] WebSocketDisconnect inside run(): session={session.id} "
+            f"code={e.code} reason={e.reason!r}"
+        )
+    except Exception as e:
+        logger.exception(f"[WS] unhandled session error: {e}")
+    finally:
+        await session.close()

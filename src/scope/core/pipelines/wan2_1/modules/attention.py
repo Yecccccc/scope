@@ -3,7 +3,18 @@
 import platform
 
 import torch
-from flash_attn import flash_attn_func
+
+# Hard-disable flash_attn / sageattention on this host: the prebuilt wheels
+# require GLIBC_2.32, which is unavailable here. We force the SDPA fallback
+# path instead.
+_FORCE_SDPA = True
+
+try:
+    if _FORCE_SDPA:
+        raise ImportError("flash_attn disabled; using SDPA fallback.")
+    from flash_attn import flash_attn_func
+except ImportError:
+    flash_attn_func = None
 
 
 def is_hopper_gpu():
@@ -20,30 +31,33 @@ def is_b200_gpu():
 
 FLASH_ATTN_3_AVAILABLE = False
 
-try:
-    import flash_attn_interface
-
-    FLASH_ATTN_3_AVAILABLE = is_hopper_gpu()
-except ModuleNotFoundError:
-    pass
-
-if not FLASH_ATTN_3_AVAILABLE and platform.system() != "Windows":
+if not _FORCE_SDPA:
     try:
-        from kernels import get_kernel
+        import flash_attn_interface
 
-        flash_attn_3_hub = get_kernel(
-            "kernels-community/flash-attn3", revision="fake-ops-return-probs"
-        )
-        flash_attn_interface = flash_attn_3_hub
         FLASH_ATTN_3_AVAILABLE = is_hopper_gpu()
-    except Exception:
+    except ModuleNotFoundError:
         pass
 
-try:
-    import flash_attn
+    if not FLASH_ATTN_3_AVAILABLE and platform.system() != "Windows":
+        try:
+            from kernels import get_kernel
 
-    FLASH_ATTN_2_AVAILABLE = True
-except ModuleNotFoundError:
+            flash_attn_3_hub = get_kernel(
+                "kernels-community/flash-attn3", revision="fake-ops-return-probs"
+            )
+            flash_attn_interface = flash_attn_3_hub
+            FLASH_ATTN_3_AVAILABLE = is_hopper_gpu()
+        except Exception:
+            pass
+
+    try:
+        import flash_attn
+
+        FLASH_ATTN_2_AVAILABLE = flash_attn_func is not None
+    except ModuleNotFoundError:
+        FLASH_ATTN_2_AVAILABLE = False
+else:
     FLASH_ATTN_2_AVAILABLE = False
 
 sageattn_func = None
@@ -52,7 +66,9 @@ SAGEATTN_AVAILABLE = False
 # loading SageAttention 2.2.0 in the sage module causes static on a H100
 # Do not try to load SageAttention on B200 GPUs because at the moment
 # SageAttention 2.2.0 is not supported on B200 GPUs
-if not is_hopper_gpu() and not is_b200_gpu():
+# Also skip when _FORCE_SDPA is set: the prebuilt sageattention wheel on this
+# host links against GLIBC_2.32 and fails to import.
+if not _FORCE_SDPA and not is_hopper_gpu() and not is_b200_gpu():
     from .sage import SAGEATTN_AVAILABLE, sageattn_func
 
 import warnings
@@ -98,11 +114,33 @@ def flash_attention(
     dtype:          torch.dtype. Apply when dtype of q/k/v is not float16/bfloat16.
     """
     if not FLASH_ATTN_3_AVAILABLE:
-        return flash_attn_func(
-            q,
-            k,
-            v,
+        if FLASH_ATTN_2_AVAILABLE and flash_attn_func is not None:
+            return flash_attn_func(
+                q,
+                k,
+                v,
+            )
+        # SDPA fallback: q/k/v come in as [B, L, N, C]; SDPA expects [B, N, L, C].
+        out_dtype = q.dtype
+        if q_lens is not None or k_lens is not None:
+            warnings.warn(
+                "Padding mask is disabled when using scaled_dot_product_attention. It can have a significant impact on performance."
+            )
+        q_sdpa = q.transpose(1, 2).to(dtype)
+        k_sdpa = k.transpose(1, 2).to(dtype)
+        v_sdpa = v.transpose(1, 2).to(dtype)
+        if q_scale is not None:
+            q_sdpa = q_sdpa * q_scale
+        out = torch.nn.functional.scaled_dot_product_attention(
+            q_sdpa,
+            k_sdpa,
+            v_sdpa,
+            attn_mask=None,
+            is_causal=causal,
+            dropout_p=dropout_p,
+            scale=softmax_scale,
         )
+        return out.transpose(1, 2).contiguous().to(out_dtype)
     half_dtypes = (torch.float16, torch.bfloat16)
     assert dtype in half_dtypes
     assert q.device.type == "cuda" and q.size(-1) <= 256

@@ -1,5 +1,6 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { StreamPage } from "./pages/StreamPage";
+import { WsPreviewPage } from "./pages/WsPreviewPage";
 import { Toaster } from "./components/ui/sonner";
 import { PipelinesProvider } from "./contexts/PipelinesContext";
 import { LoRAsProvider } from "./contexts/LoRAsContext";
@@ -25,6 +26,17 @@ type AuthResult =
 function App() {
   const [isHandlingAuth, setIsHandlingAuth] = useState(true);
   const [authResult, setAuthResult] = useState<AuthResult>(null);
+
+  // Allow opting into the WebSocket-based streaming preview via
+  // `?ws=1` or `?transport=ws`. Lets users bypass WebRTC entirely
+  // when ICE/STUN/TURN cannot establish a path.
+  const useWsPreview = useMemo(() => {
+    if (typeof window === "undefined") return false;
+    const params = new URLSearchParams(window.location.search);
+    if (params.get("ws") === "1") return true;
+    if (params.get("transport") === "ws") return true;
+    return false;
+  }, []);
 
   useEffect(() => {
     // Initialize Electron auth callback listener (if running in Electron)
@@ -94,6 +106,17 @@ function App() {
         </div>
         <Toaster />
       </div>
+    );
+  }
+
+  // Render the standalone WebSocket-based preview when explicitly requested.
+  // This bypasses the WebRTC stack entirely and is useful when ICE fails.
+  if (useWsPreview) {
+    return (
+      <>
+        <WsPreviewPage />
+        <Toaster />
+      </>
     );
   }
 

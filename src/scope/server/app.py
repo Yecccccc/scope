@@ -20,7 +20,15 @@ from typing import TYPE_CHECKING, Any
 
 import click
 import uvicorn
-from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Query, Request
+from fastapi import (
+    BackgroundTasks,
+    Depends,
+    FastAPI,
+    HTTPException,
+    Query,
+    Request,
+    WebSocket,
+)
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import (
     FileResponse,
@@ -1363,6 +1371,61 @@ async def close_webrtc_session(
     except Exception as e:
         logger.error(f"Error closing WebRTC session {session_id}: {e}")
         raise HTTPException(status_code=500, detail=str(e)) from e
+
+
+# ---------------------------------------------------------------------------
+# WebSocket video streaming (TCP fallback for WebRTC)
+# ---------------------------------------------------------------------------
+@app.websocket("/api/v1/ws/stream")
+async def websocket_stream_endpoint(websocket: WebSocket):
+    """TCP-based video streaming fallback when WebRTC ICE cannot establish.
+
+    Protocol: see :mod:`scope.server.websocket_streaming`. The first message
+    must be a JSON text frame with the same shape as the
+    ``initialParameters`` field of ``POST /api/v1/webrtc/offer`` (graph,
+    pipeline_ids, prompts, etc.). Frames are then pushed to the client as
+    binary WebSocket messages (one JPEG per video frame, with an 8-byte
+    header to identify the source sink).
+    """
+    from .websocket_streaming import handle_websocket_stream
+
+    # Detailed handshake-time logging so the client never has to dig into
+    # browser DevTools to understand why a WS connection failed.
+    client = getattr(websocket, "client", None)
+    headers = websocket.headers if hasattr(websocket, "headers") else {}
+    upgrade = headers.get("upgrade") if hasattr(headers, "get") else None
+    origin = headers.get("origin") if hasattr(headers, "get") else None
+    user_agent = headers.get("user-agent") if hasattr(headers, "get") else None
+    forwarded_for = (
+        headers.get("x-forwarded-for") if hasattr(headers, "get") else None
+    )
+    forwarded_proto = (
+        headers.get("x-forwarded-proto") if hasattr(headers, "get") else None
+    )
+    logger.info(
+        "[WS] /api/v1/ws/stream upgrade requested "
+        "client=%s upgrade=%s origin=%s xff=%s xfp=%s ua=%s",
+        client,
+        upgrade,
+        origin,
+        forwarded_for,
+        forwarded_proto,
+        user_agent,
+    )
+
+    try:
+        await handle_websocket_stream(
+            websocket,
+            pipeline_manager=pipeline_manager,
+            tempo_sync=tempo_sync,
+        )
+    except Exception:
+        logger.exception(
+            "[WS] /api/v1/ws/stream session crashed before/during handshake"
+        )
+        raise
+    finally:
+        logger.info("[WS] /api/v1/ws/stream session terminated client=%s", client)
 
 
 def _session_has_graph_record_nodes(session) -> bool:
