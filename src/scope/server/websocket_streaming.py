@@ -481,6 +481,10 @@ class WebSocketStreamSession:
             # `flags` is the client-assigned 16-bit sequence number used for
             # end-to-end latency measurement. We forward it as the frame PTS
             # so it (best-effort) flows through the pipeline back to the sink.
+            if self._upstream_frames % 30 == 0:
+                logger.info(
+                    f"[WS DBG] rx binary: flags={flags} frame#{self._upstream_frames}"
+                )
             await self._handle_input_video_jpeg(index, payload, seq=flags)
         else:
             logger.warning(
@@ -635,6 +639,7 @@ class WebSocketStreamSession:
                             and ts.is_valid
                             and ts.time_base == Fraction(1, 1)
                             and ts.pts is not None
+                            and int(ts.pts) > 0
                         ):
                             seq_out = int(ts.pts) & 0xFFFF
                             seq_source = "pipeline_ts"
@@ -655,6 +660,10 @@ class WebSocketStreamSession:
                         seq_out = self._inflight_seqs.pop()
                         self._inflight_seqs.clear()
                         seq_source = "deque_fallback"
+                    elif seq_out == 0 and not self._inflight_seqs:
+                        # Pipeline returned a "valid" timestamp with pts=0
+                        # but no inflight seqs available — nothing to pair.
+                        seq_source = "no_match"
                     # TEMP DEBUG: trace why client sees seq=0. Remove once verified.
                     if not first_frame_emitted or self._upstream_frames % 30 == 0:
                         logger.info(

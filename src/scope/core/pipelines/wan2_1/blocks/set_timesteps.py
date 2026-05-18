@@ -84,10 +84,14 @@ class SetTimestepsBlock(ModularPipelineBlocks):
             denoising_step_list = torch.tensor(
                 denoising_step_list,
                 dtype=torch.long,
+                device="cpu",
             )
 
-        if block_state.current_denoising_step_list is None or not torch.equal(
-            block_state.current_denoising_step_list, denoising_step_list
+        # Compare on CPU to avoid device mismatch in multi-GPU setups
+        current = block_state.current_denoising_step_list
+        if current is None or not torch.equal(
+            current.cpu() if current.is_cuda else current,
+            denoising_step_list.cpu() if denoising_step_list.is_cuda else denoising_step_list,
         ):
             block_state.current_denoising_step_list = denoising_step_list.clone()
 
