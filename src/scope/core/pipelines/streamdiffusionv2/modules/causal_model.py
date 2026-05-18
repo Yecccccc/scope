@@ -165,23 +165,21 @@ class CausalWanSelfAttention(nn.Module):
             frame_seqlen = math.prod(grid_sizes[0][1:]).item()
             sink_tokens = self.sink_size * frame_seqlen
             current_start_frame = current_start // frame_seqlen
+
+            # Apply RoPE only to query; keys stored raw in cache for correct
+            # relative positioning after eviction shifts.
             roped_query = causal_rope_apply(
                 q, grid_sizes, freqs, start_frame=current_start_frame
             ).type_as(v)
-            roped_key = causal_rope_apply(
-                k, grid_sizes, freqs, start_frame=current_start_frame
-            ).type_as(v)
 
-            current_end = current_start + roped_query.shape[1]
-            # If we are using local attention and the current KV cache size is larger than the local attention size, we need to truncate the KV cache
+            current_end = current_start + q.shape[1]
             kv_cache_size = kv_cache["k"].shape[1]
-            num_new_tokens = roped_query.shape[1]
+            num_new_tokens = q.shape[1]
+
             if (current_end > kv_cache["global_end_index"].item()) and (
                 num_new_tokens + kv_cache["local_end_index"].item() > kv_cache_size
             ):
-                # Calculate the number of new tokens added in this step
-                # Shift existing cache content left to discard oldest tokens
-                # Clone the source slice to avoid overlapping memory error
+                # Eviction: shift cache left to discard oldest non-sink tokens
                 num_evicted_tokens = (
                     num_new_tokens + kv_cache["local_end_index"].item() - kv_cache_size
                 )
@@ -206,7 +204,18 @@ class CausalWanSelfAttention(nn.Module):
                         + num_rolled_tokens,
                     ].clone()
                 )
-                # Insert the new keys/values at the end
+                # Update frame_start tracking: eviction removes oldest frames
+                # after sink, so the logical frame offset for position
+                # sink_tokens shifts forward by num_evicted_tokens / frame_seqlen
+                if "frame_start" not in kv_cache:
+                    # First eviction: frames currently in cache are contiguous
+                    # starting from frame 0 (sink) then frames after sink.
+                    # After eviction the first non-sink frame index advances.
+                    kv_cache["frame_start"] = torch.zeros(
+                        1, dtype=torch.long, device=q.device
+                    )
+                kv_cache["frame_start"] += num_evicted_tokens // frame_seqlen
+
                 local_end_index = (
                     kv_cache["local_end_index"].item()
                     + current_end
@@ -214,24 +223,77 @@ class CausalWanSelfAttention(nn.Module):
                     - num_evicted_tokens
                 )
                 local_start_index = local_end_index - num_new_tokens
-                kv_cache["k"][:, local_start_index:local_end_index] = roped_key
+                # Store RAW (un-RoPEd) key and value
+                kv_cache["k"][:, local_start_index:local_end_index] = k
                 kv_cache["v"][:, local_start_index:local_end_index] = v
 
             else:
-                # Assign new keys/values directly up to current_end
+                # No eviction needed: append directly
                 local_end_index = (
                     kv_cache["local_end_index"].item()
                     + current_end
                     - kv_cache["global_end_index"].item()
                 )
                 local_start_index = local_end_index - num_new_tokens
-                kv_cache["k"][:, local_start_index:local_end_index] = roped_key
+                # Store RAW (un-RoPEd) key and value
+                kv_cache["k"][:, local_start_index:local_end_index] = k
                 kv_cache["v"][:, local_start_index:local_end_index] = v
+
+            # --- Dynamic RoPE application on the active cache window ---
+            # Build correct frame indices for each token in cache.
+            # Layout: [sink_tokens (frames 0..sink_size-1)] [sliding window]
+            # The sliding window's logical frame start depends on evictions.
+            active_k = kv_cache["k"][:, :local_end_index]
+            active_v = kv_cache["v"][:, :local_end_index]
+
+            # Determine the logical start frame of the non-sink region
+            if "frame_start" in kv_cache:
+                window_frame_start = kv_cache["frame_start"].item()
+            else:
+                window_frame_start = 0
+
+            # Handle initial fill phase: cache may have fewer tokens than sink_tokens
+            if local_end_index <= sink_tokens:
+                # All current tokens are within the sink region
+                num_active_frames = local_end_index // frame_seqlen
+                if num_active_frames > 0:
+                    active_grid = grid_sizes.clone()
+                    active_grid[:, 0] = num_active_frames
+                    roped_cache_k = causal_rope_apply(
+                        active_k, active_grid, freqs, start_frame=0
+                    ).type_as(v)
+                else:
+                    roped_cache_k = active_k
+            else:
+                # Split into sink and window, apply RoPE separately
+                sink_k = active_k[:, :sink_tokens]
+                window_k = active_k[:, sink_tokens:]
+
+                # Sink: always at frames 0..sink_size-1
+                sink_grid = grid_sizes.clone()
+                sink_grid[:, 0] = self.sink_size
+                roped_sink_k = causal_rope_apply(
+                    sink_k, sink_grid, freqs, start_frame=0
+                ).type_as(v)
+
+                # Window: logical frames start at (sink_size + window_frame_start)
+                num_window_tokens = local_end_index - sink_tokens
+                num_window_frames = num_window_tokens // frame_seqlen
+                if num_window_frames > 0:
+                    window_grid = grid_sizes.clone()
+                    window_grid[:, 0] = num_window_frames
+                    window_logical_start = self.sink_size + window_frame_start
+                    roped_window_k = causal_rope_apply(
+                        window_k, window_grid, freqs, start_frame=window_logical_start
+                    ).type_as(v)
+                    roped_cache_k = torch.cat([roped_sink_k, roped_window_k], dim=1)
+                else:
+                    roped_cache_k = roped_sink_k
 
             x = attention(
                 roped_query,
-                kv_cache["k"][:, :local_end_index],
-                kv_cache["v"][:, :local_end_index],
+                roped_cache_k,
+                active_v,
             )
 
             kv_cache["global_end_index"].fill_(current_end)
