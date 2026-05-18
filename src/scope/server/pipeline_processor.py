@@ -804,6 +804,54 @@ class PipelineProcessor:
                 raw_timestamps = output_dict.get(ts_key)
                 if port == "video" and raw_timestamps is None:
                     raw_timestamps = output_dict.get("video_timestamps")
+                # Fallback for pipelines that don't propagate timestamps
+                # through their internal blocks (e.g. longlive / wan2_1).
+                #
+                # The pipeline_processor already collected the input
+                # timestamps for this call into call_params[<port>_timestamps]
+                # (see ~line 686). We map each *output* frame back to one of
+                # those *input* timestamps by linear index proportion:
+                #
+                #     in_idx = floor(out_idx * len(in_ts) / len(out_frames))
+                #
+                # Why proportional and not "always the newest input"?
+                #   - A single pipeline call consumes M input frames and
+                #     emits N output frames. The N outputs are then sent to
+                #     the client one by one over ~N/fps_out seconds.
+                #   - If every output were stamped with the newest input
+                #     pts, the e2e number we report would correspond to
+                #     "the chunk's first emitted frame" only — every
+                #     subsequent frame in the same chunk would have a
+                #     hidden +(k/fps_out) extra latency on the user's
+                #     screen that doesn't show up in the metric.
+                #   - Proportional mapping spreads the credit so each
+                #     output frame is paired with an input frame from
+                #     roughly the same temporal slot inside the chunk,
+                #     making the metric track the *trailing edge* of
+                #     perceived latency rather than just the leading edge.
+                if raw_timestamps is None:
+                    in_ts_key = (
+                        "video_timestamps" if port == "video" else f"{port}_timestamps"
+                    )
+                    in_ts = call_params.get(in_ts_key)
+                    if isinstance(in_ts, list) and in_ts:
+                        # Keep only entries with a usable pts; preserve order.
+                        valid_in_ts: list[MediaTimestamp] = [
+                            ts
+                            for ts in in_ts
+                            if isinstance(ts, MediaTimestamp) and ts.pts is not None
+                        ]
+                        if valid_in_ts:
+                            n_out = max(len(frames), 1)
+                            n_in = len(valid_in_ts)
+                            mapped: list[MediaTimestamp] = []
+                            for out_idx in range(len(frames)):
+                                # out_idx in [0, n_out-1] -> in_idx in [0, n_in-1]
+                                in_idx = (out_idx * n_in) // n_out
+                                if in_idx >= n_in:
+                                    in_idx = n_in - 1
+                                mapped.append(valid_in_ts[in_idx])
+                            raw_timestamps = mapped
                 timestamps = self._normalize_timestamps(raw_timestamps, len(frames))
                 for idx, frame in enumerate(frames):
                     packet = VideoPacket(tensor=frame, timestamp=timestamps[idx])

@@ -109,6 +109,11 @@ def _parse_graph_node_ids_by_type(
 class WebSocketStreamSession:
     """A single client streaming session over WebSocket."""
 
+    # Hard cap for the in-flight seq deque. Only acts as a memory safety
+    # net; the pairing logic on the sink side eagerly drains older entries
+    # (see _pump_sink) so this should never be reached in practice.
+    _INFLIGHT_MAXLEN: int = 512
+
     def __init__(
         self,
         ws: WebSocket,
@@ -142,15 +147,22 @@ class WebSocketStreamSession:
         # In-flight seqs awaiting echo back to the client for end-to-end
         # latency measurement. We can't rely on PTS transiting the pipeline
         # because the local pipeline path emits VideoPackets with empty
-        # MediaTimestamp(). Use FIFO semantics: each sink output is paired
-        # with the *oldest* still-unmatched upstream seq. This correctly
-        # reflects the true end-to-end delay (capture -> pipeline -> render)
-        # the user actually experiences, which is dominated by the queue
-        # backlog inside the pipeline when input fps > output fps.
-        # Bounded; if the deque ever fills, oldest entries are dropped
-        # automatically (deque(maxlen=...) behaviour) so it can't grow
-        # without limit even under sustained pipeline frame-drop.
-        self._inflight_seqs: deque[int] = deque(maxlen=512)
+        # MediaTimestamp().
+        #
+        # Pairing semantics (matches user intent: "how long does *a frame
+        # the pipeline actually processed* take to reach the screen"):
+        #   * On every output frame, take the NEWEST queued upstream seq
+        #     (deque.pop) as the one that triggered this output.
+        #   * Then clear the deque entirely — older queued seqs are frames
+        #     the pipeline silently dropped (input fps > output fps), so
+        #     they should not be measured at all. The user explicitly does
+        #     not care about dropped frames; we only report latency for
+        #     frames that made it through.
+        #
+        # This produces a stable number around the true single-frame
+        # capture-to-display latency, regardless of how badly the input is
+        # over-feeding the pipeline.
+        self._inflight_seqs: deque[int] = deque(maxlen=self._INFLIGHT_MAXLEN)
 
     # ============================== lifecycle ==============================
     async def run(self) -> None:
@@ -615,6 +627,7 @@ class WebSocketStreamSession:
                     # output JPEG to the camera capture timestamp it stamped
                     # on the upload side. 0 means "no match available".
                     seq_out = 0
+                    seq_source = "none"
                     try:
                         ts = packet.timestamp
                         if (
@@ -624,23 +637,29 @@ class WebSocketStreamSession:
                             and ts.pts is not None
                         ):
                             seq_out = int(ts.pts) & 0xFFFF
+                            seq_source = "pipeline_ts"
                     except Exception:
                         seq_out = 0
                     # PTS-through-pipeline fallback: most local pipelines
-                    # construct fresh VideoPackets without timestamps, so the
-                    # block above produces 0. Pop the *oldest* in-flight seq
-                    # (FIFO) so the latency we report reflects the real
-                    # capture-to-render delay including any queue backlog
-                    # inside the pipeline. The deque is bounded, so if the
-                    # pipeline silently drops frames the deque self-trims
-                    # at the head (deque(maxlen=...) behaviour) — we don't
-                    # need extra draining here.
+                    # construct fresh VideoPackets without timestamps, so
+                    # the block above produces 0.
+                    #
+                    # Semantics: pair this output with the NEWEST queued
+                    # upstream seq (the most recent frame the pipeline
+                    # could have observed when it produced this output),
+                    # then drop every older queued seq — those represent
+                    # frames the pipeline silently skipped because input
+                    # fps outran processing fps, and the user doesn't want
+                    # them counted in the latency.
                     if seq_out == 0 and self._inflight_seqs:
-                        seq_out = self._inflight_seqs.popleft()
+                        seq_out = self._inflight_seqs.pop()
+                        self._inflight_seqs.clear()
+                        seq_source = "deque_fallback"
                     # TEMP DEBUG: trace why client sees seq=0. Remove once verified.
                     if not first_frame_emitted or self._upstream_frames % 30 == 0:
                         logger.info(
                             f"[WS DBG] echo sink={sink_id} seq_out={seq_out} "
+                            f"src={seq_source} "
                             f"inflight_remaining={len(self._inflight_seqs)}"
                         )
                 except Exception as e:
