@@ -148,5 +148,5 @@ class StreamDiffusionV2Config(BasePipelineConfig):
             width=512,
             denoising_steps=[1000, 750],
         ),
-        "video": ModeDefaults(default=True),
+        "video": ModeDefaults(default=True, denoising_steps=[750]),
     }
