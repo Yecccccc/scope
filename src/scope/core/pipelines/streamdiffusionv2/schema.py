@@ -133,11 +133,20 @@ class StreamDiffusionV2Config(BasePipelineConfig):
             order=7, component="noise", modes=["video"], is_load_param=False
         ),
     )
+    kv_cache_attention_bias: float = Field(
+        default=0.3,
+        ge=0.0,
+        le=1.0,
+        description="Controls attention bias on cached past frames to reduce flickering. Lower values (e.g. 0.3) reduce reliance on past frames, mitigating error accumulation. Set to 1.0 to disable.",
+        json_schema_extra=ui_field_config(
+            order=8, component="cache", is_load_param=False
+        ),
+    )
     quantization: Quantization | None = Field(
         default=None,
         description="Quantization method for the diffusion model.",
         json_schema_extra=ui_field_config(
-            order=8, component="quantization", is_load_param=True
+            order=9, component="quantization", is_load_param=True
         ),
     )
     input_size: int = input_size_field(default=4)

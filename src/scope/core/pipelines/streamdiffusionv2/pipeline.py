@@ -165,7 +165,7 @@ class StreamDiffusionV2Pipeline(Pipeline, LoRAEnabledPipeline, VACEEnabledPipeli
         # does not work properly
         self.state.set("current_start_frame", 0)
         self.state.set("manage_cache", True)
-        self.state.set("kv_cache_attention_bias", 1.0)
+        self.state.set("kv_cache_attention_bias", 0.3)
         self.state.set("noise_scale", 0.7)
         self.state.set("noise_controller", True)
 

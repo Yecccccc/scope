@@ -24,6 +24,27 @@ import math
 # Changed from max-autotune to max-autotune-no-cudagraphs because max-autotune did not play well with VACE code.
 flex_attention = torch.compile(flex_attention, dynamic=False, mode="max-autotune-no-cudagraphs")
 
+# Constants for flex_attention operations
+FLEX_ATTENTION_ALIGNMENT = 128
+KV_CACHE_ATTENTION_BIAS_DISABLED = 1.0
+
+
+def _pad_tensor_for_flex_attention(
+    tensor: torch.Tensor, target_length: int, pad_dim: int = 1
+) -> torch.Tensor:
+    """Pad tensor to target_length along pad_dim. Returns original if no padding needed."""
+    current_length = tensor.shape[pad_dim]
+    padded_length = target_length - current_length
+
+    if padded_length <= 0:
+        return tensor
+
+    pad_shape = list(tensor.shape)
+    pad_shape[pad_dim] = padded_length
+
+    padding = torch.zeros(pad_shape, device=tensor.device, dtype=tensor.dtype)
+    return torch.cat([tensor, padding], dim=pad_dim)
+
 
 def causal_rope_apply(x, grid_sizes, freqs, start_frame=0):
     n, c = x.size(2), x.size(3) // 2
@@ -91,6 +112,7 @@ class CausalWanSelfAttention(nn.Module):
         kv_cache=None,
         current_start=0,
         current_end=0,
+        kv_cache_attention_bias=1.0,
     ):
         r"""
         Args:
@@ -228,11 +250,67 @@ class CausalWanSelfAttention(nn.Module):
                 kv_cache["k"][:, local_start_index:local_end_index] = roped_key
                 kv_cache["v"][:, local_start_index:local_end_index] = v
 
-            x = attention(
-                roped_query,
-                kv_cache["k"][:, :local_end_index],
-                kv_cache["v"][:, :local_end_index],
-            )
+            cached_k = kv_cache["k"][:, :local_end_index]
+            cached_v = kv_cache["v"][:, :local_end_index]
+
+            if kv_cache_attention_bias != KV_CACHE_ATTENTION_BIAS_DISABLED:
+                # Use flex_attention with bias to mitigate error accumulation in past frames
+                # log_scale in (0, 1]: smaller values = less attention to past frame tokens
+                log_scale = math.log(kv_cache_attention_bias)
+
+                # Exclude first frame and current block from bias
+                # num_frame_per_block = 1 for StreamDiffusionV2
+                cache_current_block_start = (
+                    local_end_index - frame_seqlen * 1
+                )
+
+                # Pad to multiple of FLEX_ATTENTION_ALIGNMENT
+                q_len = roped_query.shape[1]
+                kv_len = cached_k.shape[1]
+                target_padded_length = (
+                    math.ceil(max(q_len, kv_len) / FLEX_ATTENTION_ALIGNMENT)
+                    * FLEX_ATTENTION_ALIGNMENT
+                )
+
+                padded_roped_query = _pad_tensor_for_flex_attention(
+                    roped_query, target_padded_length, pad_dim=1
+                )
+                padded_k = _pad_tensor_for_flex_attention(
+                    cached_k, target_padded_length, pad_dim=1
+                )
+                padded_v = _pad_tensor_for_flex_attention(
+                    cached_v, target_padded_length, pad_dim=1
+                )
+
+                # Convert scalars to tensors to avoid ShapeAsConstantBuffer dtype issues during compilation
+                frame_seqlen_tensor = torch.as_tensor(
+                    frame_seqlen, dtype=torch.int32, device=roped_query.device
+                )
+                cache_current_block_start_tensor = torch.as_tensor(
+                    cache_current_block_start, dtype=torch.int32, device=roped_query.device
+                ).squeeze()
+                log_scale_tensor = torch.as_tensor(
+                    log_scale, dtype=roped_query.dtype, device=roped_query.device
+                )
+
+                def score_mod(score, b_idx, h_idx, q_idx, kv_idx):
+                    # Apply bias only to past frames (exclude first frame and current block)
+                    return torch.where(
+                        (kv_idx >= frame_seqlen_tensor)
+                        & (kv_idx < cache_current_block_start_tensor),
+                        score + log_scale_tensor,
+                        score,
+                    )
+
+                x = flex_attention(
+                    query=padded_roped_query.transpose(2, 1).contiguous(),
+                    key=padded_k.transpose(2, 1).contiguous(),
+                    value=padded_v.transpose(2, 1).contiguous(),
+                    score_mod=score_mod,
+                )[:, :, :q_len].transpose(2, 1)
+            else:
+                # Use original attention path when bias is disabled (1.0)
+                x = attention(roped_query, cached_k, cached_v)
 
             kv_cache["global_end_index"].fill_(current_end)
             kv_cache["local_end_index"].fill_(local_end_index)
@@ -301,6 +379,7 @@ class CausalWanAttentionBlock(nn.Module):
         crossattn_cache=None,
         current_start=0,
         current_end=0,
+        kv_cache_attention_bias=1.0,
     ):
         r"""
         Args:
@@ -330,6 +409,7 @@ class CausalWanAttentionBlock(nn.Module):
             kv_cache,
             current_start,
             current_end,
+            kv_cache_attention_bias,
         )
 
         # with amp.autocast(dtype=torch.float32):
@@ -613,6 +693,7 @@ class CausalWanModel(ModelMixin, ConfigMixin):
         crossattn_cache: dict = None,
         current_start: int = 0,
         current_end: int = 0,
+        kv_cache_attention_bias: float = 1.0,
     ):
         r"""
         Run the diffusion model with kv caching.
@@ -718,6 +799,7 @@ class CausalWanModel(ModelMixin, ConfigMixin):
                         "crossattn_cache": crossattn_cache[block_index],
                         "current_start": current_start,
                         "current_end": current_end,
+                        "kv_cache_attention_bias": kv_cache_attention_bias,
                     }
                 )
                 x = block(x, **kwargs)
