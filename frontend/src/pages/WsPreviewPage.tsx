@@ -55,9 +55,18 @@ export function WsPreviewPage({
   defaultPipelineId = "longlive",
 }: WsPreviewPageProps) {
   const [pipelineId, setPipelineId] = useState(defaultPipelineId);
-  const [prompt, setPrompt] = useState(
-    "A 3D animated scene. A panda walks along a path towards the camera in a park on a spring day."
-  );
+  // Prompt has two flavors:
+  //   - `draftPrompt`: what's in the textarea right now (user is typing).
+  //   - `appliedPrompt`: what was last actually pushed into the pipeline.
+  // We decouple them so editing the textarea doesn't reshuffle pipeline
+  // params on every keystroke; the user explicitly clicks "Apply prompt"
+  // to push the change. This also keeps `initialParameters` (used by the
+  // hook to send the WS init message on (re)connect) stable until the
+  // user has confirmed the change.
+  const DEFAULT_PROMPT =
+    "A 3D animated scene. A panda walks along a path towards the camera in a park on a spring day.";
+  const [draftPrompt, setDraftPrompt] = useState(DEFAULT_PROMPT);
+  const [appliedPrompt, setAppliedPrompt] = useState(DEFAULT_PROMPT);
   const [sourceKind, setSourceKind] = useState<SourceKind>("sample");
   const [sampleIndex, setSampleIndex] = useState(0);
   const [videoFile, setVideoFile] = useState<File | null>(null);
@@ -70,7 +79,7 @@ export function WsPreviewPage({
   const initialParameters = useMemo(
     () => ({
       input_mode: "video",
-      prompts: [{ text: prompt, weight: 100.0 }],
+      prompts: [{ text: appliedPrompt, weight: 100.0 }],
       prompt_interpolation_method: "linear",
       noise_scale: 0.7,
       noise_controller: true,
@@ -122,7 +131,7 @@ export function WsPreviewPage({
         ],
       },
     }),
-    [pipelineId, prompt]
+    [pipelineId, appliedPrompt]
   );
 
   const {
@@ -134,8 +143,10 @@ export function WsPreviewPage({
     isConnected,
     error,
     fps,
+    latencyMs,
     connect,
     disconnect,
+    sendParameterUpdate,
     sendVideoFrame,
     logs,
     clearLogs,
@@ -516,6 +527,36 @@ export function WsPreviewPage({
     setStarted(false);
   };
 
+  // Push the current draft prompt to the running pipeline without
+  // reconnecting. The server's `_handle_text` routes any JSON message into
+  // `frame_processor.update_parameters(...)`, which is the same hot-update
+  // path used by the WebRTC data channel. We send only the `prompts` field
+  // so unrelated params (graph, denoising_step_list, ...) aren't disturbed.
+  const handleApplyPrompt = useCallback(() => {
+    const next = draftPrompt.trim();
+    if (!next) {
+      log("warn", "prompt is empty; ignoring apply");
+      return;
+    }
+    const payload = {
+      prompts: [{ text: next, weight: 100.0 }],
+      prompt_interpolation_method: "linear",
+    };
+    if (isConnected) {
+      sendParameterUpdate(payload);
+      log("info", `applied prompt: ${next}`);
+    } else {
+      // Not connected yet: still update `appliedPrompt` so the next
+      // `connect()` call sends the new prompt as part of the WS init
+      // message. This is the natural pre-Start flow.
+      log(
+        "info",
+        "not connected; staged prompt will apply on next Start"
+      );
+    }
+    setAppliedPrompt(next);
+  }, [draftPrompt, isConnected, log, sendParameterUpdate]);
+
   // Cleanup file URL on unmount.
   useEffect(() => {
     return () => {
@@ -548,6 +589,8 @@ export function WsPreviewPage({
   };
 
   const sinkFps = sinks[0] ? fps[sinks[0].node_id] || 0 : 0;
+  const sinkLatency = sinks[0] ? latencyMs[sinks[0].node_id] || 0 : 0;
+  const promptDirty = draftPrompt !== appliedPrompt;
 
   return (
     <div
@@ -592,20 +635,58 @@ export function WsPreviewPage({
             <span style={{ fontSize: 12, color: "#9aa0a6" }}>Status</span>
             <div style={{ ...inputStyle, fontFamily: "ui-monospace, monospace" }}>
               {status} · pipeline: {pipelineLoadStatus} · out fps:{" "}
-              {sinkFps.toFixed(1)} · in fps: {uploadFps.toFixed(1)}
+              {sinkFps.toFixed(1)} · in fps: {uploadFps.toFixed(1)} · e2e:{" "}
+              {sinkLatency > 0 ? `${sinkLatency.toFixed(0)} ms` : "—"}
             </div>
           </label>
         </div>
 
-        <label style={{ display: "flex", flexDirection: "column", gap: 4, marginBottom: 12 }}>
-          <span style={{ fontSize: 12, color: "#9aa0a6" }}>Prompt</span>
+        <div style={{ display: "flex", flexDirection: "column", gap: 4, marginBottom: 12 }}>
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline" }}>
+            <span style={{ fontSize: 12, color: "#9aa0a6" }}>
+              Prompt
+              {promptDirty && (
+                <span style={{ marginLeft: 6, color: "#e8b339" }}>
+                  · unapplied changes
+                </span>
+              )}
+            </span>
+            <button
+              onClick={handleApplyPrompt}
+              disabled={!promptDirty || !draftPrompt.trim()}
+              style={{
+                ...smallBtnStyle,
+                background: promptDirty ? "#3f6df0" : "#1a1a22",
+                color: promptDirty ? "white" : "#cfd2d6",
+                borderColor: promptDirty ? "#3f6df0" : "#2a2a31",
+                cursor: promptDirty && draftPrompt.trim() ? "pointer" : "not-allowed",
+                fontWeight: 600,
+              }}
+              title={
+                isConnected
+                  ? "Push the new prompt to the running pipeline"
+                  : "Stage the prompt; will apply on next Start"
+              }
+            >
+              {isConnected ? "Apply prompt" : "Stage prompt"}
+            </button>
+          </div>
           <textarea
-            value={prompt}
-            onChange={e => setPrompt(e.target.value)}
+            value={draftPrompt}
+            onChange={e => setDraftPrompt(e.target.value)}
+            onKeyDown={e => {
+              // Cmd/Ctrl+Enter is a common shortcut for "submit" in
+              // multi-line text inputs; wire it up so users can apply
+              // without taking their hands off the keyboard.
+              if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+                e.preventDefault();
+                handleApplyPrompt();
+              }
+            }}
             rows={2}
             style={{ ...inputStyle, resize: "vertical", fontFamily: "inherit" }}
           />
-        </label>
+        </div>
 
         <div style={{ display: "flex", gap: 12, alignItems: "center", marginBottom: 12, flexWrap: "wrap" }}>
           <span style={{ fontSize: 12, color: "#9aa0a6" }}>Source:</span>

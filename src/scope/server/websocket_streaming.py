@@ -46,6 +46,7 @@ import logging
 import struct
 import time
 import uuid
+from collections import deque
 from fractions import Fraction
 from typing import TYPE_CHECKING, Any
 
@@ -138,6 +139,18 @@ class WebSocketStreamSession:
         # Synthetic PTS counter for uploaded frames (each source node has its
         # own monotonic counter so packets carry a sensible timestamp).
         self._upstream_pts: dict[str, int] = {}
+        # In-flight seqs awaiting echo back to the client for end-to-end
+        # latency measurement. We can't rely on PTS transiting the pipeline
+        # because the local pipeline path emits VideoPackets with empty
+        # MediaTimestamp(). Use FIFO semantics: each sink output is paired
+        # with the *oldest* still-unmatched upstream seq. This correctly
+        # reflects the true end-to-end delay (capture -> pipeline -> render)
+        # the user actually experiences, which is dominated by the queue
+        # backlog inside the pipeline when input fps > output fps.
+        # Bounded; if the deque ever fills, oldest entries are dropped
+        # automatically (deque(maxlen=...) behaviour) so it can't grow
+        # without limit even under sustained pipeline frame-drop.
+        self._inflight_seqs: deque[int] = deque(maxlen=512)
 
     # ============================== lifecycle ==============================
     async def run(self) -> None:
@@ -347,7 +360,9 @@ class WebSocketStreamSession:
             logger.debug(f"[WS] send_text failed: {e}")
             self._closed = True
 
-    async def _send_video_jpeg(self, sink_idx: int, jpeg_bytes: bytes) -> None:
+    async def _send_video_jpeg(
+        self, sink_idx: int, jpeg_bytes: bytes, seq: int = 0
+    ) -> None:
         if self._closed:
             return
         if len(jpeg_bytes) > 0xFFFFFFFF:
@@ -357,7 +372,9 @@ class WebSocketStreamSession:
             _HEADER_FMT,
             _MSG_VIDEO_JPEG,
             sink_idx & 0xFF,
-            0,
+            seq & 0xFFFF,  # carry the upstream seq back so the client can
+                           # match this output frame to its capture timestamp
+                           # for end-to-end latency measurement.
             len(jpeg_bytes),
         )
         try:
@@ -437,7 +454,7 @@ class WebSocketStreamSession:
                 f"[WS] binary frame too small: {len(data)} bytes (header={_HEADER_SIZE})"
             )
             return
-        msg_type, index, _flags, payload_len = struct.unpack(
+        msg_type, index, flags, payload_len = struct.unpack(
             _HEADER_FMT, data[:_HEADER_SIZE]
         )
         if _HEADER_SIZE + payload_len > len(data):
@@ -449,14 +466,17 @@ class WebSocketStreamSession:
         payload = data[_HEADER_SIZE : _HEADER_SIZE + payload_len]
 
         if msg_type == _MSG_INPUT_VIDEO_JPEG:
-            await self._handle_input_video_jpeg(index, payload)
+            # `flags` is the client-assigned 16-bit sequence number used for
+            # end-to-end latency measurement. We forward it as the frame PTS
+            # so it (best-effort) flows through the pipeline back to the sink.
+            await self._handle_input_video_jpeg(index, payload, seq=flags)
         else:
             logger.warning(
                 f"[WS] unknown binary msg type: 0x{msg_type:02x} (len={payload_len})"
             )
 
     async def _handle_input_video_jpeg(
-        self, source_idx: int, jpeg_bytes: bytes
+        self, source_idx: int, jpeg_bytes: bytes, seq: int = 0
     ) -> None:
         if not self._source_ids:
             logger.warning(
@@ -482,16 +502,35 @@ class WebSocketStreamSession:
 
         try:
             video_frame = VideoFrame.from_ndarray(arr, format="rgb24")
-            # Synthesize a monotonic PTS so the downstream pacing logic has
-            # something coherent to work with.
+            # Use the client-supplied 16-bit `seq` directly as PTS so that —
+            # if the pipeline preserves timestamps end-to-end — we can echo
+            # the same value back on the output side and the client can
+            # compute capture-to-display latency precisely.
+            #
+            # We still keep a monotonic fallback counter for the upstream
+            # stats / diagnostics path; both are harmless to maintain.
             self._upstream_pts[source_node_id] = (
                 self._upstream_pts.get(source_node_id, 0) + 1
             )
-            video_frame.pts = self._upstream_pts[source_node_id]
-            video_frame.time_base = Fraction(1, 90000)
+            video_frame.pts = int(seq) & 0xFFFF
+            video_frame.time_base = Fraction(1, 1)
+            # TEMP DEBUG
+            if seq % 30 == 1:
+                logger.info(
+                    f"[WS DBG] upstream set: source={source_node_id} "
+                    f"seq={seq} pts={video_frame.pts} "
+                    f"time_base={video_frame.time_base}"
+                )
         except Exception as e:
             logger.warning(f"[WS] VideoFrame.from_ndarray failed: {e}")
             return
+
+        # Track this seq for sink-side echo. We do this *before* the put so
+        # that even if put_to_source ends up dropping the packet (queue full),
+        # the latency calc still gets a deterministic best-effort match —
+        # otherwise a partial-drop pattern would bias the metric.
+        if seq:
+            self._inflight_seqs.append(int(seq) & 0xFFFF)
 
         try:
             ok = await asyncio.to_thread(
@@ -571,6 +610,39 @@ class WebSocketStreamSession:
                     jpeg_bytes = await asyncio.to_thread(
                         _encode_jpeg, arr, self.jpeg_quality
                     )
+                    # Echo back the upstream-supplied 16-bit seq (carried by
+                    # PTS when time_base==1) so the client can match this
+                    # output JPEG to the camera capture timestamp it stamped
+                    # on the upload side. 0 means "no match available".
+                    seq_out = 0
+                    try:
+                        ts = packet.timestamp
+                        if (
+                            ts is not None
+                            and ts.is_valid
+                            and ts.time_base == Fraction(1, 1)
+                            and ts.pts is not None
+                        ):
+                            seq_out = int(ts.pts) & 0xFFFF
+                    except Exception:
+                        seq_out = 0
+                    # PTS-through-pipeline fallback: most local pipelines
+                    # construct fresh VideoPackets without timestamps, so the
+                    # block above produces 0. Pop the *oldest* in-flight seq
+                    # (FIFO) so the latency we report reflects the real
+                    # capture-to-render delay including any queue backlog
+                    # inside the pipeline. The deque is bounded, so if the
+                    # pipeline silently drops frames the deque self-trims
+                    # at the head (deque(maxlen=...) behaviour) — we don't
+                    # need extra draining here.
+                    if seq_out == 0 and self._inflight_seqs:
+                        seq_out = self._inflight_seqs.popleft()
+                    # TEMP DEBUG: trace why client sees seq=0. Remove once verified.
+                    if not first_frame_emitted or self._upstream_frames % 30 == 0:
+                        logger.info(
+                            f"[WS DBG] echo sink={sink_id} seq_out={seq_out} "
+                            f"inflight_remaining={len(self._inflight_seqs)}"
+                        )
                 except Exception as e:
                     logger.warning(f"[WS] encode error ({sink_id}): {e}")
                     continue
@@ -586,7 +658,7 @@ class WebSocketStreamSession:
                     except Exception:
                         pass
 
-                await self._send_video_jpeg(sink_idx, jpeg_bytes)
+                await self._send_video_jpeg(sink_idx, jpeg_bytes, seq=seq_out)
         except asyncio.CancelledError:
             pass
         except Exception as e:

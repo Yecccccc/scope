@@ -62,6 +62,19 @@ export interface UseWebSocketStreamResult {
   error: string | null;
   /** FPS measured per sink_node_id. */
   fps: Record<string, number>;
+  /**
+   * End-to-end latency (ms), measured per sink_node_id.
+   *
+   * Each uploaded frame is stamped with a 16-bit sequence number; the server
+   * threads it through the pipeline as the frame PTS and echoes the same
+   * value back on the corresponding output JPEG. The hook records the
+   * upload timestamp for each seq and, when the matching output frame
+   * arrives, reports `now - upload_ts` as the EWMA-smoothed latency.
+   *
+   * Returns 0 (no entry) if no matched frame has been observed yet, or if
+   * the pipeline path drops timestamps (e.g. cloud relay mode).
+   */
+  latencyMs: Record<string, number>;
   connect: () => void;
   disconnect: () => void;
   /** Send a parameter-update JSON message (mirrors the WebRTC data channel). */
@@ -131,6 +144,7 @@ export function useWebSocketStream(
   const [isConnected, setIsConnected] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [fps, setFps] = useState<Record<string, number>>({});
+  const [latencyMs, setLatencyMs] = useState<Record<string, number>>({});
   const [logs, setLogs] = useState<WsLogEntry[]>([]);
 
   const wsRef = useRef<WebSocket | null>(null);
@@ -146,6 +160,25 @@ export function useWebSocketStream(
   onStreamStopRef.current = onStreamStop;
   const logBufferSizeRef = useRef(logBufferSize);
   logBufferSizeRef.current = logBufferSize;
+
+  // ---- End-to-end latency tracking --------------------------------------
+  // Each upload is tagged with a monotonically-increasing 16-bit seq; the
+  // server echoes it back as `flags` on the corresponding output JPEG. We
+  // remember the upload timestamp keyed by seq so we can compute
+  // capture-to-display latency exactly when the matching frame returns.
+  //
+  // Special case: seq 0 is reserved for "unknown / no match available", so
+  // the counter starts at 1 and skips 0 on wrap-around.
+  const nextSeqRef = useRef<number>(1);
+  // Map<seq, performance.now() ms at upload>. Bounded LRU-style: oldest
+  // entries are dropped once we exceed the cap (covers the case where the
+  // pipeline drops some frames so their seqs never come back).
+  const uploadTimestampsRef = useRef<Map<number, number>>(new Map());
+  const LATENCY_MAP_MAX = 256;
+  // EWMA smoothing factor for the displayed latency (per sink). 0.2 trades
+  // ~5-frame averaging against responsiveness to sudden changes.
+  const LATENCY_EWMA_ALPHA = 0.2;
+  const latencyEwmaRef = useRef<Record<string, number>>({});
 
   const log = useCallback((level: WsLogLevel, message: string) => {
     const entry: WsLogEntry = { ts: Date.now(), level, message };
@@ -169,11 +202,15 @@ export function useWebSocketStream(
     }
     sinkRuntimesRef.current = {};
     sinkInfoByIndexRef.current = {};
+    uploadTimestampsRef.current.clear();
+    latencyEwmaRef.current = {};
+    nextSeqRef.current = 1;
     setSinks([]);
     setSources([]);
     setExpectsInputVideo(false);
     setStreams({});
     setFps({});
+    setLatencyMs({});
   }, []);
 
   const disconnect = useCallback(() => {
@@ -230,10 +267,46 @@ export function useWebSocketStream(
     [log]
   );
 
+  const recordLatencyForSeq = useCallback((sinkIdx: number, seq: number) => {
+    // TEMP DEBUG: trace why e2e is stuck. Remove once verified.
+    // eslint-disable-next-line no-console
+    console.log("[lat] rx sinkIdx=", sinkIdx, "seq=", seq);
+    // seq == 0 means "no match available" — server didn't carry a PTS
+    // through the pipeline (cloud relay mode, or first few frames before
+    // the first uploaded one made it through). Skip silently.
+    if (!seq) return;
+    const map = uploadTimestampsRef.current;
+    const sentAt = map.get(seq);
+    // eslint-disable-next-line no-console
+    console.log("[lat] lookup seq=", seq, "hit=", sentAt !== undefined, "mapSize=", map.size);
+    if (sentAt === undefined) return;
+    map.delete(seq);
+    const elapsed = performance.now() - sentAt;
+    if (!Number.isFinite(elapsed) || elapsed < 0) return;
+
+    const info = sinkInfoByIndexRef.current[sinkIdx];
+    if (!info) return;
+    const key = info.node_id;
+    const prev = latencyEwmaRef.current[key];
+    const ewma =
+      prev === undefined
+        ? elapsed
+        : prev * (1 - LATENCY_EWMA_ALPHA) + elapsed * LATENCY_EWMA_ALPHA;
+    latencyEwmaRef.current[key] = ewma;
+    setLatencyMs(prevMap => ({ ...prevMap, [key]: ewma }));
+  }, []);
+
   const handleVideoJpeg = useCallback(
-    (sinkIdx: number, payload: Uint8Array) => {
+    (sinkIdx: number, payload: Uint8Array, seq: number) => {
       const rt = ensureSinkRuntime(sinkIdx);
       if (!rt) return;
+
+      // Record latency immediately on receive — using onload would also
+      // include browser JPEG-decode time, which is part of the user-
+      // perceived latency but is best reported separately. We pick
+      // "wire-arrival" semantics here so the metric matches what the
+      // server thinks it sent.
+      recordLatencyForSeq(sinkIdx, seq);
 
       const blob = new Blob([payload], { type: "image/jpeg" });
       const url = URL.createObjectURL(blob);
@@ -271,7 +344,7 @@ export function useWebSocketStream(
       };
       img.src = url;
     },
-    [ensureSinkRuntime, log]
+    [ensureSinkRuntime, log, recordLatencyForSeq]
   );
 
   const handleBinary = useCallback(
@@ -280,7 +353,9 @@ export function useWebSocketStream(
       const view = new DataView(buffer);
       const msgType = view.getUint8(0);
       const sinkIdx = view.getUint8(1);
-      // flags = view.getUint16(2) — reserved
+      // 16-bit "flags" — repurposed as the upstream seq the server is
+      // echoing back to us so we can compute end-to-end latency.
+      const seq = view.getUint16(2);
       const payloadLen = view.getUint32(4);
       if (HEADER_SIZE + payloadLen > buffer.byteLength) {
         log("warn", "truncated binary frame from server");
@@ -288,7 +363,7 @@ export function useWebSocketStream(
       }
       const payload = new Uint8Array(buffer, HEADER_SIZE, payloadLen);
       if (msgType === MSG_VIDEO_JPEG) {
-        handleVideoJpeg(sinkIdx, payload);
+        handleVideoJpeg(sinkIdx, payload, seq);
       } else {
         log("warn", `unknown msg type 0x${msgType.toString(16)}`);
       }
@@ -441,17 +516,47 @@ export function useWebSocketStream(
     (sourceIdx: number, jpegBytes: Uint8Array) => {
       const ws = wsRef.current;
       if (!ws || ws.readyState !== WebSocket.OPEN) return;
-      // Build binary frame: [msg_type=0x10][index][flags=0][len][payload]
+
+      // Allocate the next 16-bit seq, skipping 0 (which the server uses to
+      // mean "no match available"). The wraparound is harmless because we
+      // only need a tiny LRU window — a few seconds at the configured FPS.
+      let seq = nextSeqRef.current;
+      let nextSeq = (seq + 1) & 0xffff;
+      if (nextSeq === 0) nextSeq = 1;
+      nextSeqRef.current = nextSeq;
+
+      // Record the upload timestamp so we can compute end-to-end latency
+      // when the matching output frame echoes the same seq back.
+      const map = uploadTimestampsRef.current;
+      // If we're wrapping around very fast and a stale entry still exists,
+      // overwrite it; that frame is gone anyway. Bound the map to avoid
+      // unbounded growth when frames are dropped mid-pipeline.
+      map.set(seq, performance.now());
+      if (map.size > LATENCY_MAP_MAX) {
+        // `Map` preserves insertion order, so the first key is the oldest.
+        const oldest = map.keys().next().value;
+        if (oldest !== undefined) map.delete(oldest);
+      }
+
+      // Build binary frame: [msg_type=0x10][index][seq=flags][len][payload]
       const buf = new ArrayBuffer(HEADER_SIZE + jpegBytes.byteLength);
       const view = new DataView(buf);
       view.setUint8(0, MSG_INPUT_VIDEO_JPEG);
       view.setUint8(1, sourceIdx & 0xff);
-      view.setUint16(2, 0);
+      view.setUint16(2, seq);
       view.setUint32(4, jpegBytes.byteLength);
       new Uint8Array(buf, HEADER_SIZE).set(jpegBytes);
       try {
         ws.send(buf);
+        // TEMP DEBUG: trace upload seq. Remove once verified.
+        if (seq % 30 === 1) {
+          // eslint-disable-next-line no-console
+          console.log("[lat] tx seq=", seq, "mapSize=", map.size);
+        }
       } catch (e) {
+        // Roll back the timestamp record so a transient send failure
+        // doesn't leave a stale entry blocking the LRU window forever.
+        map.delete(seq);
         log(
           "warn",
           `sendVideoFrame failed: ${e instanceof Error ? e.message : String(e)}`
@@ -486,6 +591,7 @@ export function useWebSocketStream(
     isConnected,
     error,
     fps,
+    latencyMs,
     connect,
     disconnect,
     sendParameterUpdate,
