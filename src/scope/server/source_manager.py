@@ -123,11 +123,19 @@ class SourceManager:
     # ------------------------------------------------------------------
 
     def route_frame_to_source(self, frame_tensor, source_node_id: str) -> bool:
-        """Route a pre-converted tensor frame to a source node's queues."""
+        """Route a pre-converted tensor frame to a source node's queues.
+
+        Returns True only if the frame was successfully enqueued to ALL
+        downstream queues. Returns False if any queue rejected it because
+        it was full — callers (e.g. WebSocketStreamingSession) rely on
+        this to decide whether to track the frame's seq for latency
+        accounting.
+        """
         queues = self._source_queues_by_node.get(source_node_id)
         if not queues:
             return False
 
+        all_ok = True
         for sq in queues:
             try:
                 sq.put_nowait(frame_tensor)
@@ -135,8 +143,9 @@ class SourceManager:
                 logger.debug(
                     "Source node %s queue full, dropping frame", source_node_id
                 )
+                all_ok = False
 
-        return True
+        return all_ok
 
     def route_frame_to_all_sources(self, frame_tensor) -> bool:
         """Route a pre-converted tensor frame to all generic source queues."""

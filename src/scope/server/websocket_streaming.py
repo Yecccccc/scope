@@ -212,8 +212,15 @@ class WebSocketStreamSession:
         self._closed = False
         self._sink_ids: list[str] = []
         self._source_ids: list[str] = []
-        # Default config — can be overridden by the client's init message
-        self.fps_target: float = 15.0
+        # Default config — can be overridden by the client's init message.
+        # Bumped from 15 → 30 to reduce sink-queue dwell time: the pump
+        # tick period is 1/fps_target, so a chunk of N frames pushed by
+        # the pipeline drains in N / fps_target seconds. Pipeline GPU
+        # output rate is the actual upper bound (~6 fps for nfpb=2),
+        # so 30 is effectively "don't throttle" — the queue stays nearly
+        # empty and last-frame latency [3] = chunk_size / 30 instead of
+        # chunk_size / 15. See optimization_attempts.md §6 e2e breakdown.
+        self.fps_target: float = 30.0
         self.jpeg_quality: int = 75
         self._pump_tasks: list[asyncio.Task] = []
         # Captured in run() so worker threads (FrameProcessor's
@@ -227,24 +234,33 @@ class WebSocketStreamSession:
         # Synthetic PTS counter for uploaded frames (each source node has its
         # own monotonic counter so packets carry a sensible timestamp).
         self._upstream_pts: dict[str, int] = {}
-        # In-flight seqs awaiting echo back to the client for end-to-end
-        # latency measurement. We can't rely on PTS transiting the pipeline
-        # because the local pipeline path emits VideoPackets with empty
-        # MediaTimestamp().
+        # In-flight seqs awaiting echo back to the client.
         #
-        # Pairing semantics (matches user intent: "how long does *a frame
-        # the pipeline actually processed* take to reach the screen"):
-        #   * On every output frame, take the NEWEST queued upstream seq
-        #     (deque.pop) as the one that triggered this output.
-        #   * Then clear the deque entirely — older queued seqs are frames
-        #     the pipeline silently dropped (input fps > output fps), so
-        #     they should not be measured at all. The user explicitly does
-        #     not care about dropped frames; we only report latency for
-        #     frames that made it through.
+        # Two complementary uses:
+        #   1. Latency fallback: when the pipeline drops PTS (some local
+        #      paths construct fresh VideoPackets with empty
+        #      ``MediaTimestamp``), ``_pump_sink`` falls back to
+        #      ``popleft`` to pair the OLDEST queued upstream seq with
+        #      this output. This measures real capture-to-display delay
+        #      (input-queue dwell + chunk time).
+        #   2. Backlog diagnostic: ``len(self._inflight_seqs)`` in the
+        #      echo log == approximate ``frames_uploaded - frames_emitted``,
+        #      i.e. how far the server is behind the client. To keep this
+        #      meaningful even when PTS transits successfully, we ALSO
+        #      ``popleft`` one entry on every emitted frame in the
+        #      PTS-success branch (see ``_pump_sink``). Without that
+        #      symmetric drain, the deque would grow monotonically and
+        #      mask the real bottleneck.
         #
-        # This produces a stable number around the true single-frame
-        # capture-to-display latency, regardless of how badly the input is
-        # over-feeding the pipeline.
+        # Append discipline: only seqs that successfully entered the
+        # pipeline input queue (``put_to_source`` returned True) are
+        # appended — frames dropped at ingest must not inflate backlog.
+        #
+        # Bounded by ``_INFLIGHT_MAXLEN`` so a runaway client cannot
+        # blow up memory; oldest entries are evicted by the deque when
+        # the cap is hit (a coarse drop signal — latency for evicted
+        # seqs is silently lost, but ``maxlen=512`` is well above any
+        # realistic backlog).
         self._inflight_seqs: deque[int] = deque(maxlen=self._INFLIGHT_MAXLEN)
 
     # ============================== lifecycle ==============================
@@ -700,13 +716,6 @@ class WebSocketStreamSession:
             logger.warning(f"[WS] VideoFrame.from_ndarray failed: {e}")
             return
 
-        # Track this seq for sink-side echo. We do this *before* the put so
-        # that even if put_to_source ends up dropping the packet (queue full),
-        # the latency calc still gets a deterministic best-effort match —
-        # otherwise a partial-drop pattern would bias the metric.
-        if seq:
-            self._inflight_seqs.append(int(seq) & 0xFFFF)
-
         try:
             ok = await asyncio.to_thread(
                 self.frame_processor.put_to_source,
@@ -716,6 +725,16 @@ class WebSocketStreamSession:
         except Exception as e:
             logger.exception(f"[WS] put_to_source failed: {e}")
             return
+
+        # Only track seqs that actually made it into the pipeline input
+        # queue. Frames dropped by put_nowait (queue full when client
+        # uploads faster than the pipeline can drain) must NOT enter
+        # ``_inflight_seqs`` — under the FIFO ``popleft`` pairing in
+        # ``_pump_sink``, including dropped seqs would make the latency
+        # metric report the wait-then-drop time of frames the pipeline
+        # never saw, which is meaningless for user-perceived delay.
+        if ok and seq:
+            self._inflight_seqs.append(int(seq) & 0xFFFF)
 
         if not ok:
             logger.debug(
@@ -826,17 +845,20 @@ class WebSocketStreamSession:
                     # construct fresh VideoPackets without timestamps, so
                     # the block above produces 0.
                     #
-                    # Semantics: pair this output with the NEWEST queued
-                    # upstream seq (the most recent frame the pipeline
-                    # could have observed when it produced this output),
-                    # then drop every older queued seq — those represent
-                    # frames the pipeline silently skipped because input
-                    # fps outran processing fps, and the user doesn't want
-                    # them counted in the latency.
+                    # Semantics: pair this output with the OLDEST queued
+                    # upstream seq (FIFO via popleft). This measures the
+                    # real capture-to-display delay including the time
+                    # the frame spent waiting in the input queue when
+                    # client upload fps > pipeline processing fps.
                     if seq_out == 0 and self._inflight_seqs:
-                        seq_out = self._inflight_seqs.pop()
-                        self._inflight_seqs.clear()
+                        seq_out = self._inflight_seqs.popleft()
                         seq_source = "deque_fallback"
+                    elif seq_source == "pipeline_ts" and self._inflight_seqs:
+                        # PTS already gave us an accurate seq for the
+                        # client; still drain one entry so the deque
+                        # length stays a faithful "uploaded - emitted"
+                        # backlog gauge instead of growing forever.
+                        self._inflight_seqs.popleft()
                     # TEMP DEBUG: trace why client sees seq=0. Remove once verified.
                     if not first_frame_emitted or self._upstream_frames % 30 == 0:
                         logger.info(
