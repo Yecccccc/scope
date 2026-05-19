@@ -16,6 +16,15 @@ interface UseWebRTCStatsProps {
   isStreaming: boolean;
   sinkNodeIdsRef?: React.RefObject<string[]>;
   sinkMidMapRef?: React.RefObject<Record<string, string>>;
+  /**
+   * Optional WS-transport stats forwarded from `useUnifiedWebSocket`.
+   *
+   * When `peerConnectionRef.current` is null we treat the active transport
+   * as WS and synthesize a `perSinkStats` map from these. WebRTC mode
+   * leaves them undefined, so this branch is dead code there.
+   */
+  wsFps?: Record<string, number>;
+  wsBitrate?: Record<string, number>;
 }
 
 interface InboundVideoStats extends RTCStats {
@@ -49,6 +58,8 @@ export function useWebRTCStats({
   isStreaming,
   sinkNodeIdsRef,
   sinkMidMapRef,
+  wsFps,
+  wsBitrate,
 }: UseWebRTCStatsProps) {
   const [perSinkStats, setPerSinkStats] = useState<Record<string, WebRTCStats>>(
     {}
@@ -59,11 +70,48 @@ export function useWebRTCStats({
   const fpsHistoryPerTrackRef = useRef<Record<string, number[]>>({});
   const bitrateHistoryPerTrackRef = useRef<Record<string, number[]>>({});
 
+  // ---- WS-transport branch ------------------------------------------------
+  // When we have no peer connection, the WebRTC `getStats()` path is a
+  // no-op. Instead we project the WS-side fps/bitrate maps directly into
+  // the same `perSinkStats` shape the UI already consumes, so neither the
+  // stats overlay nor downstream code has to special-case transports.
+  useEffect(() => {
+    if (peerConnectionRef.current) return; // WebRTC path handles it
+    if (!isStreaming) {
+      setPerSinkStats({});
+      return;
+    }
+    const fpsMap = wsFps ?? {};
+    const bitrateMap = wsBitrate ?? {};
+    const sinkIds = new Set<string>([
+      ...Object.keys(fpsMap),
+      ...Object.keys(bitrateMap),
+      ...((sinkNodeIdsRef?.current ?? []) as string[]),
+    ]);
+    const next: Record<string, WebRTCStats> = {};
+    for (const id of sinkIds) {
+      next[id] = {
+        fps: fpsMap[id] ?? 0,
+        bitrate: bitrateMap[id] ?? 0,
+      };
+    }
+    setPerSinkStats(next);
+  }, [
+    peerConnectionRef,
+    isStreaming,
+    wsFps,
+    wsBitrate,
+    sinkNodeIdsRef,
+  ]);
+
+
   const calculateStats = useCallback(async () => {
     const pc = peerConnectionRef.current;
     const sinkIds = sinkNodeIdsRef?.current ?? [];
 
-    if (!pc || !isStreaming) {
+    // WS transport: don't touch perSinkStats — the WS branch effect owns it.
+    if (!pc) return;
+    if (!isStreaming) {
       setPerSinkStats({});
       return;
     }
@@ -181,23 +229,34 @@ export function useWebRTCStats({
     if (isStreaming && pc) {
       calculateStats();
       statsIntervalRef.current = setInterval(calculateStats, 1000);
-    } else {
-      if (statsIntervalRef.current) {
-        clearInterval(statsIntervalRef.current);
-        statsIntervalRef.current = null;
-      }
-      previousPerTrackRef.current = {};
-      fpsHistoryPerTrackRef.current = {};
-      bitrateHistoryPerTrackRef.current = {};
-      setPerSinkStats({});
+      return () => {
+        if (statsIntervalRef.current) {
+          clearInterval(statsIntervalRef.current);
+          statsIntervalRef.current = null;
+        }
+      };
     }
 
-    return () => {
-      if (statsIntervalRef.current) {
-        clearInterval(statsIntervalRef.current);
-        statsIntervalRef.current = null;
-      }
-    };
+    if (statsIntervalRef.current) {
+      clearInterval(statsIntervalRef.current);
+      statsIntervalRef.current = null;
+    }
+    // Reset only the WebRTC-derived bookkeeping. The `perSinkStats` map is
+    // owned jointly with the WS branch above, which clears it on its own
+    // when streaming stops, so we must not stomp on its writes here when
+    // there is no peer connection (WS transport).
+    previousPerTrackRef.current = {};
+    fpsHistoryPerTrackRef.current = {};
+    bitrateHistoryPerTrackRef.current = {};
+    if (!isStreaming && !pc) {
+      // Already handled by the WS branch effect, nothing else to do.
+      return;
+    }
+    if (!isStreaming) {
+      // WebRTC mode, stream stopped: clear visible stats.
+      setPerSinkStats({});
+    }
+    // isStreaming && !pc: WS transport active — leave perSinkStats alone.
   }, [isStreaming, peerConnectionRef, calculateStats]);
 
   return { perSinkStats };

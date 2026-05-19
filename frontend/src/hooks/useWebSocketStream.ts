@@ -60,8 +60,16 @@ export interface UseWebSocketStreamResult {
   isConnecting: boolean;
   isConnected: boolean;
   error: string | null;
+  /** Backend session id assigned to this WS stream (mirrors WebRTC sessionId). */
+  sessionId: string | null;
   /** FPS measured per sink_node_id. */
   fps: Record<string, number>;
+  /**
+   * Receive bandwidth in bits/sec, sampled per sink_node_id over the last
+   * second. Mirrors the WebRTC `bytesReceived`-derived bitrate so the
+   * stats UI can display the same number regardless of transport.
+   */
+  bitrate: Record<string, number>;
   /**
    * End-to-end latency (ms), measured per sink_node_id.
    *
@@ -100,6 +108,9 @@ interface SinkRuntime {
   stream: MediaStream;
   frameCount: number;
   lastFpsTs: number;
+  /** Bytes received since the last bitrate sample window started. */
+  bytesAccum: number;
+  lastBitrateTs: number;
 }
 
 function buildWsUrl(path: string): string {
@@ -143,7 +154,9 @@ export function useWebSocketStream(
   const [isConnecting, setIsConnecting] = useState(false);
   const [isConnected, setIsConnected] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [sessionId, setSessionId] = useState<string | null>(null);
   const [fps, setFps] = useState<Record<string, number>>({});
+  const [bitrate, setBitrate] = useState<Record<string, number>>({});
   const [latencyMs, setLatencyMs] = useState<Record<string, number>>({});
   const [logs, setLogs] = useState<WsLogEntry[]>([]);
 
@@ -210,7 +223,9 @@ export function useWebSocketStream(
     setExpectsInputVideo(false);
     setStreams({});
     setFps({});
+    setBitrate({});
     setLatencyMs({});
+    setSessionId(null);
   }, []);
 
   const disconnect = useCallback(() => {
@@ -258,6 +273,8 @@ export function useWebSocketStream(
         stream,
         frameCount: 0,
         lastFpsTs: performance.now(),
+        bytesAccum: 0,
+        lastBitrateTs: performance.now(),
       };
       sinkRuntimesRef.current[sinkIdx] = rt;
       setStreams(prev => ({ ...prev, [info.node_id]: stream }));
@@ -268,17 +285,12 @@ export function useWebSocketStream(
   );
 
   const recordLatencyForSeq = useCallback((sinkIdx: number, seq: number) => {
-    // TEMP DEBUG: trace why e2e is stuck. Remove once verified.
-    // eslint-disable-next-line no-console
-    console.log("[lat] rx sinkIdx=", sinkIdx, "seq=", seq);
     // seq == 0 means "no match available" — server didn't carry a PTS
     // through the pipeline (cloud relay mode, or first few frames before
     // the first uploaded one made it through). Skip silently.
     if (!seq) return;
     const map = uploadTimestampsRef.current;
     const sentAt = map.get(seq);
-    // eslint-disable-next-line no-console
-    console.log("[lat] lookup seq=", seq, "hit=", sentAt !== undefined, "mapSize=", map.size);
     if (sentAt === undefined) return;
     map.delete(seq);
     const elapsed = performance.now() - sentAt;
@@ -307,6 +319,24 @@ export function useWebSocketStream(
       // "wire-arrival" semantics here so the metric matches what the
       // server thinks it sent.
       recordLatencyForSeq(sinkIdx, seq);
+
+      // Accumulate received bytes (header + JPEG payload combined into
+      // payload.byteLength here; close enough — header is 8B per frame
+      // which is ~0.1% noise at typical JPEG sizes). Sample once per
+      // second so the WS bitrate readout matches what WebRTC stats
+      // report (bits/sec averaged over a 1s window).
+      rt.bytesAccum += payload.byteLength;
+      const nowBr = performance.now();
+      const dtBr = nowBr - rt.lastBitrateTs;
+      if (dtBr >= 1000) {
+        const info = sinkInfoByIndexRef.current[sinkIdx];
+        if (info) {
+          const bps = (rt.bytesAccum * 8 * 1000) / dtBr;
+          setBitrate(prev => ({ ...prev, [info.node_id]: bps }));
+        }
+        rt.bytesAccum = 0;
+        rt.lastBitrateTs = nowBr;
+      }
 
       const blob = new Blob([payload], { type: "image/jpeg" });
       const url = URL.createObjectURL(blob);
@@ -391,6 +421,8 @@ export function useWebSocketStream(
         setSinks(sinksInfo);
         setSources(sourcesInfo);
         setExpectsInputVideo(Boolean(payload.expects_input_video));
+        const sid = typeof payload.session_id === "string" ? payload.session_id : null;
+        setSessionId(sid);
         setIsConnected(true);
         setIsConnecting(false);
         log(
@@ -499,9 +531,45 @@ export function useWebSocketStream(
   const sendParameterUpdate = useCallback(
     (params: Record<string, unknown>) => {
       const ws = wsRef.current;
-      if (!ws || ws.readyState !== WebSocket.OPEN) return;
+      if (!ws || ws.readyState !== WebSocket.OPEN) {
+        // Diagnostic: surface drops before the ws is open. If you don't
+        // see [WS-FE] send below but expect a prompt to take effect, this
+        // is the most likely culprit.
+        // eslint-disable-next-line no-console
+        console.log(
+          "[WS-FE] sendParameterUpdate dropped (ws not open)",
+          { readyState: ws?.readyState, keys: Object.keys(params) }
+        );
+        return;
+      }
       try {
         ws.send(JSON.stringify(params));
+        // Diagnostic: one line per outbound parameter update so the
+        // browser console mirrors the server-side [WS] param_update.
+        // We summarize prompts the same way the server does to make
+        // visual diffing easy.
+        // eslint-disable-next-line no-console
+        const prompts = (params as { prompts?: unknown }).prompts;
+        let promptSummary: unknown = undefined;
+        if (Array.isArray(prompts)) {
+          promptSummary = prompts.map((p) => {
+            const t =
+              typeof p === "string"
+                ? p
+                : (p as { text?: string; prompt?: string })?.text ??
+                  (p as { text?: string; prompt?: string })?.prompt ??
+                  "";
+            const s = String(t).replace(/\n/g, " ").trim();
+            return s.length > 60 ? s.slice(0, 60) + "…" : s;
+          });
+        }
+        // eslint-disable-next-line no-console
+        console.log("[WS-FE] send", {
+          keys: Object.keys(params),
+          prompts: promptSummary,
+          node_id: (params as { node_id?: unknown }).node_id,
+          _quantized: (params as { _quantized?: unknown })._quantized,
+        });
       } catch (e) {
         log(
           "error",
@@ -590,7 +658,9 @@ export function useWebSocketStream(
     isConnecting,
     isConnected,
     error,
+    sessionId,
     fps,
+    bitrate,
     latencyMs,
     connect,
     disconnect,

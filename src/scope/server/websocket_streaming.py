@@ -63,9 +63,65 @@ from .media_packets import ensure_video_packet
 if TYPE_CHECKING:
     from .pipeline_manager import PipelineManager
     from .tempo_sync import TempoSync
+    from .webrtc import WebRTCManager
 
 
 logger = logging.getLogger(__name__)
+
+
+def _summarize_param_payload(payload: dict) -> str:
+    """Compact one-line summary of a parameter-update payload for logging.
+
+    Highlights the fields most relevant to debugging "my prompt didn't take
+    effect": prompts text (truncated), node_id routing, and quantize flags.
+    """
+    keys = list(payload.keys())
+    parts: list[str] = []
+
+    prompts = payload.get("prompts")
+    if isinstance(prompts, list):
+        texts: list[str] = []
+        for p in prompts:
+            if isinstance(p, dict):
+                t = p.get("text") or p.get("prompt") or ""
+            else:
+                t = str(p)
+            t = (t or "").strip().replace("\n", " ")
+            if len(t) > 60:
+                t = t[:60] + "…"
+            texts.append(t)
+        parts.append(f"prompts({len(prompts)})={texts!r}")
+    elif prompts is not None:
+        parts.append(f"prompts={prompts!r}")
+
+    if "node_id" in payload:
+        parts.append(f"node_id={payload.get('node_id')!r}")
+    if payload.get("_quantized"):
+        parts.append("_quantized=1")
+    if "paused" in payload:
+        parts.append(f"paused={payload.get('paused')}")
+
+    parts.append(f"keys={keys}")
+    return " ".join(parts)
+
+
+class _WSPCStub:
+    """Minimal aiortc-PeerConnection stand-in for WS sessions.
+
+    The recording HTTP endpoints in ``app.py`` and bookkeeping in
+    :class:`WebRTCManager` reach into ``session.pc.connectionState`` to
+    decide whether a session is alive. WS sessions don't have a real
+    PeerConnection, so we expose just the one attribute everything cares
+    about. ``"connected"`` while alive, ``"closed"`` after teardown — that
+    keeps ``get_active_session_count`` and the manager's broadcast loops
+    happy without inventing aiortc state semantics we don't need.
+    """
+
+    def __init__(self) -> None:
+        self.connectionState = "connected"
+
+    def close(self) -> None:
+        self.connectionState = "closed"
 
 
 # ---- Wire-format constants ----
@@ -119,12 +175,39 @@ class WebSocketStreamSession:
         ws: WebSocket,
         pipeline_manager: PipelineManager,
         tempo_sync: TempoSync | None = None,
+        webrtc_manager: "WebRTCManager | None" = None,
     ):
         self.id = str(uuid.uuid4())
         self.ws = ws
         self.pipeline_manager = pipeline_manager
         self.tempo_sync = tempo_sync
+        # Optional reference to the global WebRTCManager. When provided,
+        # this session registers itself in ``webrtc_manager.sessions`` so the
+        # HTTP recording endpoints (``/api/v1/recordings/...``) can find it
+        # by ``session_id`` exactly like a WebRTC session. The recording
+        # endpoints only need ``session.frame_processor`` (for graph record
+        # nodes) and ``session.pc.connectionState``; the other Session
+        # fields (video_track, relay, recording_manager, ...) stay None,
+        # which the endpoints already handle gracefully.
+        self.webrtc_manager: "WebRTCManager | None" = webrtc_manager
         self.frame_processor: FrameProcessor | None = None
+        # ---- Session-shape fields the rest of the server code expects ----
+        # Recording endpoints + WebRTCManager helpers read these directly.
+        # Setting them here once means we don't have to special-case WS
+        # sessions in app.py — the existing field checks (e.g.
+        # ``session.recording_manager``, ``session.video_track``) already
+        # produce the right errors when these are None.
+        self.pc = _WSPCStub()
+        self.video_track = None
+        self.audio_track = None
+        self.relay = None
+        self.recording_manager = None
+        self.user_id = None
+        self.connection_id = None
+        self.connection_info = None
+        self.notification_sender = None
+        self.additional_tracks: list = []
+        self.input_handlers: list = []
         self._send_lock = asyncio.Lock()
         self._closed = False
         self._sink_ids: list[str] = []
@@ -301,6 +384,27 @@ class WebSocketStreamSession:
             return
         logger.info(f"[WS] FrameProcessor started for session {self.id}")
 
+        # ---- Register with WebRTCManager so HTTP recording endpoints
+        # ---- (which look up sessions by id via webrtc_manager.get_session)
+        # ---- can drive graph record nodes for this WS session.
+        # ----
+        # ---- We only register *after* frame_processor.start() succeeds —
+        # ---- before that, recording endpoints would see a half-built
+        # ---- session with no sink_manager and would 500 on lookup.
+        if self.webrtc_manager is not None:
+            try:
+                self.webrtc_manager.sessions[self.id] = self  # type: ignore[assignment]
+                logger.info(
+                    f"[WS] Registered session {self.id} with WebRTCManager "
+                    f"(recording HTTP endpoints can now find it)"
+                )
+            except Exception as e:
+                # Registration failure must not abort streaming — recording
+                # is a secondary feature. Just log loudly so we know.
+                logger.warning(
+                    f"[WS] Failed to register session with WebRTCManager: {e}"
+                )
+
         # ---- Hand back transport metadata to client ----
         await self._send_text(
             {
@@ -340,6 +444,22 @@ class WebSocketStreamSession:
         if self._closed:
             return
         self._closed = True
+        # Mark the stub PC as closed before unregistering so anything that
+        # peeks at session.pc.connectionState during teardown sees the
+        # right state.
+        try:
+            self.pc.close()
+        except Exception:
+            pass
+        # Unregister from WebRTCManager so the recording endpoints stop
+        # finding this session id immediately. We don't call
+        # ``remove_session`` (which awaits .close() and triggers events) —
+        # we're already inside our own close path.
+        if self.webrtc_manager is not None:
+            try:
+                self.webrtc_manager.sessions.pop(self.id, None)
+            except Exception:
+                pass
         for task in self._pump_tasks:
             task.cancel()
         for task in self._pump_tasks:
@@ -447,17 +567,60 @@ class WebSocketStreamSession:
             await self._send_text({"type": "pong", "t": payload.get("t")})
             return
         if ptype == "pause":
+            # Legacy explicit-pause envelope. Kept for back-compat with any
+            # client that wraps pause as a typed message.
             if self.frame_processor is not None:
                 self.frame_processor.paused = bool(payload.get("paused", False))
             return
 
         # Default: treat as a parameter update (same shape as the WebRTC
-        # data-channel messages).
-        if self.frame_processor is not None:
-            try:
-                self.frame_processor.update_parameters(payload)
-            except Exception as e:
-                logger.warning(f"[WS] update_parameters failed: {e}")
+        # data-channel messages). The handling below mirrors
+        # ``webrtc.on_data_channel_message`` so the two transports are
+        # behaviorally identical from the user's perspective.
+        if self.frame_processor is None:
+            return
+
+        try:
+            # 1) ``paused`` is applied immediately, *before* any quantized
+            #    scheduling, so play/pause is never delayed by beat-sync.
+            #    The WebRTC code path also pokes ``session.video_track.pause``
+            #    here; WS sessions don't have a video track (frames are
+            #    pulled directly from the FrameProcessor sinks), so we just
+            #    set the flag the pump loops read.
+            if "paused" in payload:
+                self.frame_processor.paused = bool(payload["paused"])
+
+            # Diagnostic: log every parameter-update payload that reaches
+            # the WS handler so users debugging "my prompt didn't take
+            # effect" can confirm the message actually made it server-side
+            # (and with what content) before being dispatched downstream.
+            logger.info(
+                f"[WS] param_update sid={self.id} "
+                f"{_summarize_param_payload(payload)}"
+            )
+
+            # 2) ``_quantized: true`` means the client wants this update to
+            #    apply at the next beat boundary instead of immediately.
+            #    Without this branch the flag would leak through into
+            #    ``update_parameters`` and get forwarded to pipeline
+            #    processors as a stray param — silently breaking prompt
+            #    updates whenever the user has Quantize enabled.
+            if payload.pop("_quantized", False):
+                logger.info(
+                    f"[WS] param_update sid={self.id} -> "
+                    f"schedule_quantized_update (beat-aligned)"
+                )
+                self.frame_processor.schedule_quantized_update(payload)
+                return
+
+            # 3) Plain (immediate) parameter update.
+            logger.info(
+                f"[WS] param_update sid={self.id} -> "
+                f"update_parameters (immediate)"
+            )
+            self.frame_processor.update_parameters(payload)
+        except Exception as e:
+            logger.warning(f"[WS] update_parameters failed: {e}")
 
     async def _handle_binary(self, data: bytes) -> None:
         """Decode one client->server binary frame and route to its source."""
@@ -579,6 +742,12 @@ class WebSocketStreamSession:
         next_deadline = time.monotonic()
         first_frame_emitted = False
         consecutive_errors = 0
+        # Cache the most recently encoded JPEG per sink so we can re-emit it
+        # while paused without re-running the pipeline. Mirrors
+        # ``QueueVideoTrack._last_frame`` which freezes WebRTC output by
+        # repeating the last decoded VideoFrame.
+        last_jpeg_bytes: bytes | None = None
+        last_seq_out: int = 0
         try:
             while not self._closed:
                 # Pace by wall clock so we don't flood the WS.
@@ -586,6 +755,19 @@ class WebSocketStreamSession:
                 if now < next_deadline:
                     await asyncio.sleep(next_deadline - now)
                 next_deadline = max(time.monotonic(), next_deadline) + period
+
+                # Honour the same pause semantics as WebRTC: don't pull a
+                # new frame from FrameProcessor; instead re-send the last
+                # encoded JPEG so the client preview freezes on the last
+                # rendered frame and the GPU pipeline goes idle. This is
+                # what users mean by "stop generating" when they hit the
+                # play/pause toggle.
+                if fp.paused:
+                    if last_jpeg_bytes is not None:
+                        await self._send_video_jpeg(
+                            sink_idx, last_jpeg_bytes, seq=last_seq_out
+                        )
+                    continue
 
                 try:
                     if sink_id == "__primary__":
@@ -678,6 +860,9 @@ class WebSocketStreamSession:
                         pass
 
                 await self._send_video_jpeg(sink_idx, jpeg_bytes, seq=seq_out)
+                # Cache for paused-state replay (WebRTC parity).
+                last_jpeg_bytes = jpeg_bytes
+                last_seq_out = seq_out
         except asyncio.CancelledError:
             pass
         except Exception as e:
@@ -732,9 +917,15 @@ async def handle_websocket_stream(
     ws: WebSocket,
     pipeline_manager: PipelineManager,
     tempo_sync: TempoSync | None = None,
+    webrtc_manager: "WebRTCManager | None" = None,
 ) -> None:
     """FastAPI endpoint entry point — wraps a single :class:`WebSocketStreamSession`."""
-    session = WebSocketStreamSession(ws, pipeline_manager, tempo_sync)
+    session = WebSocketStreamSession(
+        ws,
+        pipeline_manager,
+        tempo_sync,
+        webrtc_manager=webrtc_manager,
+    )
     try:
         await session.run()
     except WebSocketDisconnect as e:

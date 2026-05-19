@@ -4,6 +4,12 @@ interface StatusBarProps {
   className?: string;
   fps?: number;
   bitrate?: number;
+  /**
+   * End-to-end delay in milliseconds (capture → display). Only displayed
+   * when defined; the WebRTC path doesn't currently surface this so the
+   * field stays hidden in that mode.
+   */
+  latencyMs?: number;
   onLogToggle?: () => void;
   isLogOpen?: boolean;
   logUnreadCount?: number;
@@ -14,6 +20,7 @@ export function StatusBar({
   className = "",
   fps,
   bitrate,
+  latencyMs,
   onLogToggle,
   isLogOpen,
   logUnreadCount = 0,
@@ -49,6 +56,10 @@ export function StatusBar({
 
   const fpsValue = fps !== undefined && fps > 0 ? fps.toFixed(1) : "N/A";
   const bitrateValue = formatBitrate(bitrate);
+  const latencyValue =
+    latencyMs !== undefined && Number.isFinite(latencyMs) && latencyMs > 0
+      ? `${Math.round(latencyMs)} ms`
+      : "N/A";
 
   return (
     <div
@@ -82,6 +93,14 @@ export function StatusBar({
         <div className="flex items-center gap-6 ml-auto">
           <MetricItem label="FPS" value={fpsValue} />
           <MetricItem label="Bitrate" value={bitrateValue} />
+          {/* In ws mode, latencyMs is passed (possibly undefined-valued) so
+              we always show the slot — that way the user can tell apart
+              "still warming up" (N/A) from "graph mode hides metrics". The
+              webrtc path doesn't pass the prop at all, so the slot stays
+              hidden there. */}
+          {latencyMs !== undefined ? (
+            <MetricItem label="E2E" value={latencyValue} />
+          ) : null}
         </div>
       )}
     </div>

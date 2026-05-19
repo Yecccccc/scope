@@ -24,7 +24,7 @@ import type { GraphEditorHandle } from "../components/graph/GraphEditor";
 import type { TimelinePrompt } from "../components/PromptTimeline";
 import { StatusBar } from "../components/StatusBar";
 import { LogPanel } from "../components/LogPanel";
-import { useUnifiedWebRTC } from "../hooks/useUnifiedWebRTC";
+import { useStreamTransport } from "../hooks/useStreamTransport";
 import { useTempoSync } from "../hooks/useTempoSync";
 import { MIDIProvider } from "../contexts/MIDIContext";
 import {
@@ -648,7 +648,9 @@ export function StreamPage() {
     [applyBackendParamsToSettings]
   );
 
-  // WebRTC for streaming (unified hook works in both local and cloud modes)
+  // Streaming transport (WebRTC by default; ?ws=1 / ?transport=ws → WebSocket).
+  // Both branches expose the same surface, so the rest of the page is
+  // transport-agnostic.
   const {
     remoteStream,
     remoteStreams,
@@ -664,7 +666,10 @@ export function StreamPage() {
     updateSourceNodeTrack,
     sendParameterUpdate: sendParameterUpdateWebRTC,
     sessionId,
-  } = useUnifiedWebRTC({
+    wsFps,
+    wsBitrate,
+    wsLatencyMs,
+  } = useStreamTransport({
     onParametersUpdated: handleParametersUpdated,
     onTempoUpdate: updateTempoFromNotification,
   });
@@ -799,12 +804,16 @@ export function StreamPage() {
   const isLoading =
     isDownloading || isPipelineLoading || isConnecting || isCloudConnecting;
 
-  // Get per-sink WebRTC stats (FPS / bitrate)
+  // Get per-sink WebRTC stats (FPS / bitrate). Falls back to the WS hook's
+  // own measurements when transport=websocket (peerConnectionRef.current
+  // is null in that case, so the WebRTC getStats() path stays a no-op).
   const { perSinkStats } = useWebRTCStats({
     peerConnectionRef,
     isStreaming,
     sinkNodeIdsRef,
     sinkMidMapRef,
+    wsFps,
+    wsBitrate,
   });
 
   // Video container ref for controller input pointer lock
@@ -3809,6 +3818,12 @@ export function StreamPage() {
                   videoContainerRef={videoContainerRef}
                   // Video scale mode
                   videoScaleMode={videoScaleMode}
+                  // Live metrics shown in the card header next to the title
+                  fps={Object.values(perSinkStats)[0]?.fps ?? 0}
+                  bitrate={Object.values(perSinkStats)[0]?.bitrate ?? 0}
+                  latencyMs={
+                    wsLatencyMs ? Object.values(wsLatencyMs)[0] : undefined
+                  }
                 />
               </div>
               {/* Timeline area - compact, always visible */}
@@ -4044,6 +4059,9 @@ export function StreamPage() {
         <StatusBar
           fps={Object.values(perSinkStats)[0]?.fps ?? 0}
           bitrate={Object.values(perSinkStats)[0]?.bitrate ?? 0}
+          latencyMs={
+            wsLatencyMs ? Object.values(wsLatencyMs)[0] : undefined
+          }
           onLogToggle={toggleLogPanel}
           isLogOpen={isLogPanelOpen}
           logUnreadCount={logUnreadCount}

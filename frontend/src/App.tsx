@@ -27,15 +27,15 @@ function App() {
   const [isHandlingAuth, setIsHandlingAuth] = useState(true);
   const [authResult, setAuthResult] = useState<AuthResult>(null);
 
-  // Allow opting into the WebSocket-based streaming preview via
-  // `?ws=1` or `?transport=ws`. Lets users bypass WebRTC entirely
-  // when ICE/STUN/TURN cannot establish a path.
-  const useWsPreview = useMemo(() => {
+  // Allow opting into the standalone, legacy WebSocket preview page via
+  // `?ws=legacy`. The default `?ws=1` / `?transport=ws` flow now stays on
+  // StreamPage and switches transport internally — that path lights up
+  // recording, stats forwarding, and all the other StreamPage features
+  // for WS sessions, which the legacy page doesn't have.
+  const useLegacyWsPreview = useMemo(() => {
     if (typeof window === "undefined") return false;
     const params = new URLSearchParams(window.location.search);
-    if (params.get("ws") === "1") return true;
-    if (params.get("transport") === "ws") return true;
-    return false;
+    return params.get("ws") === "legacy" || params.get("transport") === "ws-legacy";
   }, []);
 
   useEffect(() => {
@@ -111,7 +111,7 @@ function App() {
 
   // Render the standalone WebSocket-based preview when explicitly requested.
   // This bypasses the WebRTC stack entirely and is useful when ICE fails.
-  if (useWsPreview) {
+  if (useLegacyWsPreview) {
     return (
       <>
         <WsPreviewPage />

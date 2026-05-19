@@ -1418,6 +1418,7 @@ async def websocket_stream_endpoint(websocket: WebSocket):
             websocket,
             pipeline_manager=pipeline_manager,
             tempo_sync=tempo_sync,
+            webrtc_manager=webrtc_manager,
         )
     except Exception:
         logger.exception(

@@ -31,6 +31,11 @@ interface VideoOutputProps {
   videoContainerRef?: React.RefObject<HTMLDivElement | null>;
   /** Video scale mode: 'fit' fills available space, 'native' shows at actual resolution */
   videoScaleMode?: "fit" | "native";
+  /** Optional live metrics rendered in the card header next to the title. */
+  fps?: number;
+  bitrate?: number;
+  /** End-to-end delay in ms (capture → display). WS transport only; WebRTC leaves undefined. */
+  latencyMs?: number;
 }
 
 export function VideoOutput({
@@ -53,6 +58,9 @@ export function VideoOutput({
   onRequestPointerLock,
   videoContainerRef,
   videoScaleMode = "fit",
+  fps,
+  bitrate,
+  latencyMs,
 }: VideoOutputProps) {
   const { isConnected: isCloudActive } = useCloudStatus();
   const billing = useBilling();
@@ -204,7 +212,48 @@ export function VideoOutput({
   return (
     <Card className={`h-full flex flex-col ${className}`}>
       <CardHeader className="flex-shrink-0">
-        <CardTitle className="text-base font-medium">Video Output</CardTitle>
+        <div className="flex items-center justify-between gap-4">
+          <CardTitle className="text-base font-medium">Video Output</CardTitle>
+          {/* Live metrics next to the title. We always render this row so the
+              fps/bitrate slot is visible in WebRTC mode too; e2e is only
+              shown when the transport surfaces it (WS path). */}
+          {(fps !== undefined ||
+            bitrate !== undefined ||
+            latencyMs !== undefined) && (
+            <div className="flex items-center gap-4 text-xs text-muted-foreground">
+              {fps !== undefined && (
+                <div className="flex items-center gap-1">
+                  <span className="font-medium">FPS:</span>
+                  <span className="font-mono">
+                    {fps > 0 ? fps.toFixed(1) : "N/A"}
+                  </span>
+                </div>
+              )}
+              {bitrate !== undefined && (
+                <div className="flex items-center gap-1">
+                  <span className="font-medium">Bitrate:</span>
+                  <span className="font-mono">
+                    {bitrate >= 1_000_000
+                      ? `${(bitrate / 1_000_000).toFixed(1)} Mbps`
+                      : bitrate > 0
+                        ? `${Math.round(bitrate / 1000)} kbps`
+                        : "N/A"}
+                  </span>
+                </div>
+              )}
+              {latencyMs !== undefined && (
+                <div className="flex items-center gap-1">
+                  <span className="font-medium">E2E:</span>
+                  <span className="font-mono">
+                    {Number.isFinite(latencyMs) && latencyMs > 0
+                      ? `${Math.round(latencyMs)} ms`
+                      : "N/A"}
+                  </span>
+                </div>
+              )}
+            </div>
+          )}
+        </div>
       </CardHeader>
       <CardContent className="flex-1 flex items-center justify-center min-h-0 p-4">
         {streamError ? (
