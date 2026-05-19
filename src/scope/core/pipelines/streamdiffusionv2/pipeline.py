@@ -43,8 +43,32 @@ class StreamDiffusionV2Pipeline(Pipeline, LoRAEnabledPipeline, VACEEnabledPipeli
         device: torch.device | None = None,
         dtype: torch.dtype = torch.bfloat16,
         stage_callback=None,
+        device_map: dict[str, torch.device] | None = None,
     ):
         from .modules.causal_model import CausalWanModel
+
+        # Multi-GPU device mapping support.
+        # device_map keys: "generator" (diffusion model), "vae", "text_encoder"
+        # Example: {"generator": cuda:0, "vae": cuda:1, "text_encoder": cuda:1}
+        # Falls back to `device` for any component not in device_map.
+        if device_map is None:
+            device_map = {}
+        generator_device = device_map.get("generator", device)
+        vae_device = device_map.get("vae", device)
+        text_encoder_device = device_map.get("text_encoder", device)
+
+        self._device_map = {
+            "generator": generator_device,
+            "vae": vae_device,
+            "text_encoder": text_encoder_device,
+        }
+        self._multi_gpu = len(set(self._device_map.values())) > 1
+
+        if self._multi_gpu:
+            logger.info(
+                f"Multi-GPU mode: generator={generator_device}, "
+                f"vae={vae_device}, text_encoder={text_encoder_device}"
+            )
 
         # Validate resolution requirements
         # VAE downsample (8) * patch embedding downsample (2) = 16
@@ -66,7 +90,7 @@ class StreamDiffusionV2Pipeline(Pipeline, LoRAEnabledPipeline, VACEEnabledPipeli
             model_config, "generator_model_name", "generator"
         )
 
-        # Load generator with VACE support via upfront loading
+        # Load generator (diffusion model) -> generator_device
         if stage_callback:
             stage_callback("Loading diffusion model...")
         start = time.time()
@@ -84,7 +108,7 @@ class StreamDiffusionV2Pipeline(Pipeline, LoRAEnabledPipeline, VACEEnabledPipeli
         # Apply VACE wrapper if vace_path is configured (upfront loading)
         # This must happen before LoRA to get correct ordering: LoRA -> VACE -> Base
         generator.model = self._init_vace(
-            config, generator.model, device=device, dtype=dtype
+            config, generator.model, device=generator_device, dtype=dtype
         )
 
         # Initialize optional LoRA adapters on the underlying model.
@@ -107,13 +131,14 @@ class StreamDiffusionV2Pipeline(Pipeline, LoRAEnabledPipeline, VACEEnabledPipeli
             quantize_(
                 generator,
                 Float8DynamicActivationFloat8WeightConfig(granularity=PerTensor()),
-                device=device,
+                device=generator_device,
             )
 
             print(f"Quantized diffusion model to fp8 in {time.time() - start:.3f}s")
         else:
-            generator = generator.to(device=device, dtype=dtype)
+            generator = generator.to(device=generator_device, dtype=dtype)
 
+        # Load text encoder -> text_encoder_device
         if stage_callback:
             stage_callback("Loading text encoder...")
         start = time.time()
@@ -124,10 +149,9 @@ class StreamDiffusionV2Pipeline(Pipeline, LoRAEnabledPipeline, VACEEnabledPipeli
             tokenizer_path=tokenizer_path,
         )
         print(f"Loaded text encoder in {time.time() - start:.3f}s")
-        # Move text encoder to target device but use dtype of weights
-        text_encoder = text_encoder.to(device=device)
+        text_encoder = text_encoder.to(device=text_encoder_device)
 
-        # Load VAE using unified WanVAEWrapper
+        # Load VAE -> vae_device
         if stage_callback:
             stage_callback("Loading VAE...")
         start = time.time()
@@ -135,15 +159,15 @@ class StreamDiffusionV2Pipeline(Pipeline, LoRAEnabledPipeline, VACEEnabledPipeli
             model_dir=model_dir, model_name=base_model_name
         )
         print(f"Loaded VAE in {time.time() - start:.3f}s")
-        # Move VAE to target device and use target dtype
-        vae = vae.to(device=device, dtype=dtype)
+        vae = vae.to(device=vae_device, dtype=dtype)
 
-        # Create components config
+        # Create components config — use generator_device as primary for
+        # latent allocation (DenoiseBlock creates tensors on components.config.device)
         if stage_callback:
             stage_callback("Initializing pipeline...")
         components_config = {}
         components_config.update(model_config)
-        components_config["device"] = device
+        components_config["device"] = generator_device
         components_config["dtype"] = dtype
 
         components = ComponentsManager(components_config)
@@ -153,7 +177,7 @@ class StreamDiffusionV2Pipeline(Pipeline, LoRAEnabledPipeline, VACEEnabledPipeli
         components.add("text_encoder", text_encoder)
 
         embedding_blender = EmbeddingBlender(
-            device=device,
+            device=generator_device,
             dtype=dtype,
         )
         components.add("embedding_blender", embedding_blender)
@@ -225,5 +249,75 @@ class StreamDiffusionV2Pipeline(Pipeline, LoRAEnabledPipeline, VACEEnabledPipeli
         mode = resolve_input_mode(kwargs)
         apply_mode_defaults_to_state(self.state, self.__class__, mode, kwargs)
 
-        _, self.state = self.blocks(self.components, self.state)
+        if self._multi_gpu:
+            self._generate_multi_gpu()
+        else:
+            _, self.state = self.blocks(self.components, self.state)
         return {"video": postprocess_chunk(self.state.values["output_video"])}
+
+    def _move_state_tensors(self, target_device: torch.device):
+        """Move all tensor values in pipeline state to target_device."""
+        for key in list(self.state.values.keys()):
+            val = self.state.values[key]
+            if isinstance(val, torch.Tensor) and val.device != target_device:
+                self.state.values[key] = val.to(target_device, non_blocking=True)
+            elif isinstance(val, list):
+                # Handle lists of tensors (e.g. kv_cache entries)
+                for i, item in enumerate(val):
+                    if isinstance(item, torch.Tensor) and item.device != target_device:
+                        val[i] = item.to(target_device, non_blocking=True)
+                    elif isinstance(item, dict):
+                        for dk, dv in item.items():
+                            if isinstance(dv, torch.Tensor) and dv.device != target_device:
+                                item[dk] = dv.to(target_device, non_blocking=True)
+
+    @torch.no_grad()
+    def _generate_multi_gpu(self):
+        """Execute blocks with cross-device tensor transfers for multi-GPU.
+
+        Device layout:
+          - text_encoder: text_encoder_device (cuda:1)
+          - VAE encode/decode: vae_device (cuda:1)
+          - generator (denoise): generator_device (cuda:0)
+          - embedding_blender: generator_device (cuda:0)
+
+        Block execution order (from modular_blocks.py):
+          1. text_conditioning     -> text_encoder (text_encoder_device)
+          2. embedding_blending    -> embedding_blender (generator_device)
+          3. set_timesteps         -> config.device (generator_device)
+          4. setup_caches          -> config.device (generator_device)
+          5. auto_preprocess_video -> VAE encode (vae_device)
+          6. auto_prepare_latents  -> VAE encode (vae_device)
+          7. vace_encoding         -> uses existing tensors
+          8. denoise               -> generator (generator_device)
+          9. clean_kv_cache        -> no model
+          10. decode               -> VAE decode (vae_device)
+          11. prepare_next         -> no model
+        """
+        generator_device = self._device_map["generator"]
+        vae_device = self._device_map["vae"]
+
+        blocks = self.blocks.sub_blocks
+        block_names = list(blocks.keys())
+
+        # Blocks that need tensors on generator_device before execution
+        _generator_blocks = {
+            "embedding_blending", "set_timesteps", "setup_caches",
+            "denoise", "clean_kv_cache", "prepare_next",
+        }
+        # Blocks that need tensors on vae_device before execution
+        _vae_blocks = {
+            "text_conditioning", "auto_preprocess_video",
+            "auto_prepare_latents", "vace_encoding", "decode",
+        }
+
+        for block_name in block_names:
+            block = blocks[block_name]
+
+            # Move state tensors to the right device before each block
+            if block_name in _vae_blocks:
+                self._move_state_tensors(vae_device)
+            elif block_name in _generator_blocks:
+                self._move_state_tensors(generator_device)
+
+            _, self.state = block(self.components, self.state)

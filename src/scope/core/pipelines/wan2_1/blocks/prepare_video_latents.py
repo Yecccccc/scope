@@ -89,12 +89,15 @@ class PrepareVideoLatentsBlock(ModularPipelineBlocks):
 
         # Create generator from seed for reproducible generation
         block_seed = base_seed + block_state.current_start_frame
-        rng = torch.Generator(device=components.config.device).manual_seed(block_seed)
+        # Use latents.device for noise generation to handle multi-GPU case
+        # where VAE output may be on a different device than components.config.device
+        noise_device = latents.device
+        rng = torch.Generator(device=noise_device).manual_seed(block_seed)
 
         # Generate empty latents (noise)
         noise = torch.randn(
             latents.shape,
-            device=components.config.device,
+            device=noise_device,
             dtype=components.config.dtype,
             generator=rng,
         )

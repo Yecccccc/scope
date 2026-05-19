@@ -188,7 +188,9 @@ class WanVAEWrapper(torch.nn.Module):
         """
         # [batch, frames, channels, h, w] -> [batch, channels, frames, h, w]
         zs = latent.permute(0, 2, 1, 3, 4)
-        zs = zs.to(torch.bfloat16).to("cuda")
+        # Use model's actual device (supports multi-GPU where VAE may be on cuda:1)
+        model_device = next(self.model.parameters()).device
+        zs = zs.to(torch.bfloat16).to(model_device)
 
         device, dtype = latent.device, latent.dtype
         scale = self._get_scale(device, dtype)

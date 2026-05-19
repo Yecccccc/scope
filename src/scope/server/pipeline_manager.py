@@ -3,6 +3,7 @@
 import asyncio
 import gc
 import logging
+import os
 import threading
 import time
 from enum import Enum
@@ -990,12 +991,29 @@ class PipelineManager:
             if load_params:
                 quantization = load_params.get("quantization", None)
 
+            # Multi-GPU switch: set SCOPE_MULTI_GPU=1 to split model across GPUs
+            # (generator on cuda:0, VAE+TextEncoder on cuda:1).
+            # Default: single GPU (all on cuda:0).
+            multi_gpu = (
+                os.environ.get("SCOPE_MULTI_GPU", "0") == "1"
+                and torch.cuda.device_count() > 1
+            )
+            device_map = None
+            if multi_gpu:
+                device_map = {
+                    "generator": torch.device("cuda:0"),
+                    "vae": torch.device("cuda:1"),
+                    "text_encoder": torch.device("cuda:1"),
+                }
+                logger.info("StreamDiffusionV2: multi-GPU mode enabled (SCOPE_MULTI_GPU=1)")
+
             pipeline = StreamDiffusionV2Pipeline(
                 config,
                 quantization=quantization,
-                device=torch.device("cuda"),
+                device=torch.device("cuda:0"),
                 dtype=torch.bfloat16,
                 stage_callback=stage_callback,
+                device_map=device_map,
             )
             logger.info("StreamDiffusionV2 pipeline initialized")
             return pipeline
