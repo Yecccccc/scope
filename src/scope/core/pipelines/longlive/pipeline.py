@@ -1,4 +1,5 @@
 import logging
+import os
 import time
 from typing import TYPE_CHECKING
 
@@ -62,6 +63,43 @@ class LongLivePipeline(Pipeline, LoRAEnabledPipeline, VACEEnabledPipeline):
         tokenizer_path = getattr(config, "tokenizer_path", None)
 
         model_config = load_model_config(config, __file__)
+
+        # ---- Optional env override for num_frame_per_block ---------------
+        # `num_frame_per_block` is the temporal block size the LongLive
+        # model was trained with (default 3). It controls how many latent
+        # frames are denoised per pipeline call → output_frames_per_chunk
+        # = num_frame_per_block * vae_temporal_downsample_factor (default
+        # 4 → 12 frames). Lowering it reduces per-chunk wall-clock at the
+        # cost of (a) slightly higher fixed-overhead share per output
+        # frame and (b) diverging from the value used during training of
+        # the attention masks / KV-cache layout, which can degrade
+        # quality. Exposed as an env var rather than UI config so it's
+        # opt-in and obvious in startup logs when set.
+        nfpb_override = os.environ.get("SCOPE_LONGLIVE_NUM_FRAME_PER_BLOCK")
+        if nfpb_override is not None:
+            try:
+                nfpb_int = int(nfpb_override)
+                if nfpb_int < 1:
+                    raise ValueError("must be >= 1")
+                cur = getattr(model_config, "num_frame_per_block", 3)
+                if nfpb_int != cur:
+                    logger.warning(
+                        "SCOPE_LONGLIVE_NUM_FRAME_PER_BLOCK=%d overriding "
+                        "model.yaml default %d. This changes attention "
+                        "block size away from the trained value (3) and "
+                        "may impact visual quality. Per-chunk wall-clock "
+                        "and chunk_size scale roughly with this value.",
+                        nfpb_int,
+                        cur,
+                    )
+                    model_config.num_frame_per_block = nfpb_int
+            except (ValueError, TypeError) as exc:
+                logger.warning(
+                    "SCOPE_LONGLIVE_NUM_FRAME_PER_BLOCK=%r ignored: %s",
+                    nfpb_override,
+                    exc,
+                )
+
         base_model_name = getattr(model_config, "base_model_name", "Wan2.1-T2V-1.3B")
         base_model_kwargs = getattr(model_config, "base_model_kwargs", {})
         generator_model_name = getattr(
