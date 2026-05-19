@@ -1,4 +1,4 @@
-# StreamDiffusionV2 延迟调优记录
+# StreamDiffusionV2 延迟&闪烁调优记录
 
 
 # e2e 延迟组成分析
@@ -13,10 +13,19 @@
 | **VAE decode（latent→视频）** | **~100-200ms** | 解码 latent 回像素 |
 | **其他（text encode, 预处理等）** | ~50ms | |
 
-
-# steps步数从2降到1，没有明显差异，延时保持在1000ms左右（gpu双卡）
+# 延时&闪烁 优化记录
+## 1. steps步数从2降到1，效果：没有明显差异，延时保持在1000ms左右（gpu双卡）
 
 核心原因：**Transformer forward pass（去噪）并不是 E2E 延迟的主要瓶颈。**
+
+## 2. 启用 lightvae （已支持，75%剪枝版），效果：延迟没有差异，但画质和闪烁情况严重变差
+
+## 3. num_frame_per_block 从默认值 1 调到 2，效果：延时提高一倍，1000ms涨到2000ms，闪烁情况解决了，不闪烁了
+
+
+kvcache存储已经编码rope位置信息的key，改成存储rawkey 不含rope，attn时动态计算正确的位置编码。每一步推理时，只对 query 应用 RoPE；key 以原始形式 (k) 存入 cache ；新增 frame_start 字段追踪 evict 累计偏移量；Attention 前，对 cache 中的 key 分区动态应用 RoPE；Evict 移位后，下次 attention 会重新计算所有 key 的 RoPE，位置自动正确
+
+## 4. kv cache 动态编码，rope编码key 改成 raw key，效果：闪烁没有改善（也没有影响延时）
 
 
 # 延时优化关键发现
@@ -43,6 +52,7 @@
 ```
 队列等待(400ms) > VAE encode+decode(200-400ms) > 去噪(100-150ms/step) > 其他(50ms)
 ```
+
 
 ## 要显著降低延迟，应该优化 TODO：
 
